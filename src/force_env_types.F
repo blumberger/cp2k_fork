@@ -162,6 +162,9 @@ MODULE force_env_types
       TYPE(ipi_environment_type), POINTER              :: ipi_env => NULL()
       TYPE(section_vals_type), POINTER                 :: force_env_section => NULL()
       TYPE(section_vals_type), POINTER                 :: root_section => NULL()
+      !FI - CHANGE - keyword that allows surface hopping
+      LOGICAL                                          :: do_fssh
+      !FI - END CHANGE
    END TYPE force_env_type
 
 ! **************************************************************************************************

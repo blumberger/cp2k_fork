@@ -50,6 +50,12 @@ MODULE mixed_environment_types
                                               particle_list_type
    USE particle_types,                  ONLY: particle_type
    USE qs_rho_types,                    ONLY: qs_rho_p_type
+   !FI - CHANGE
+   !> Add a new object into the mixed_environment_type
+   !> Require for Non Adiabatic Molecular Dynamics
+   USE sh_types,                        ONLY: sh_env_type, &
+                                              sh_release
+   !FI - END CHANGE
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -86,6 +92,19 @@ MODULE mixed_environment_types
       TYPE(mixed_cdft_type), POINTER                   :: cdft_control => NULL()
       ! Densities from sunbsystem
       TYPE(qs_rho_p_type), DIMENSION(:), ALLOCATABLE   :: subsys_dens
+
+      !FI - CHANGE
+      !> Add a new object into the mixed_environment_type
+      !> Require for Non Adiabatic Molecular Dynamics
+      TYPE (sh_env_type)                               :: sh_env
+      ! Should be pointer type
+      !FI - CHANGE - initialise F so ASSOCIATED() checks are valid
+      REAL(KIND=dp), DIMENSION(:,:,:), POINTER         :: F => NULL()
+      !FI - END CHANGE
+      INTEGER, ALLOCATABLE, DIMENSION(:)               :: ewald_types
+      LOGICAL, ALLOCATABLE, DIMENSION(:)               :: do_electro_fist_env
+      !FI - END CHANGE
+
    END TYPE mixed_environment_type
 
 ! *** Public data types ***
@@ -323,7 +342,18 @@ CONTAINS
       IF (ASSOCIATED(mixed_env%group_distribution)) THEN
          DEALLOCATE (mixed_env%group_distribution)
       END IF
-      IF (ASSOCIATED(mixed_env%cdft_control)) THEN
+      !FI - CHANGE
+      IF (ASSOCIATED(mixed_env%F)) THEN ! Check SH is used...
+         DEALLOCATE(mixed_env%F)
+         IF (ALLOCATED(mixed_env%do_electro_fist_env)) THEN
+            DEALLOCATE(mixed_env%do_electro_fist_env)
+         END IF
+         IF (ALLOCATED(mixed_env%ewald_types)) THEN
+            DEALLOCATE(mixed_env%ewald_types)
+         END IF
+      END IF
+      !FI - END CHANGE
+      IF (ASSOCIATED(mixed_env%cdft_control)) &
          CALL mixed_cdft_type_release(mixed_env%cdft_control)
       END IF
       IF (ASSOCIATED(mixed_env%strength)) THEN
