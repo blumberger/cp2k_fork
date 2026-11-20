@@ -57,7 +57,8 @@ MODULE fist_nonbond_force
    LOGICAL, PARAMETER, PRIVATE :: debug_this_module = .FALSE.
 
    PUBLIC :: force_nonbond, &
-             bonded_correct_gaussian
+             bonded_correct_gaussian, &
+             bonded_correct_gaussian_fssh
 
 CONTAINS
 
@@ -101,6 +102,11 @@ CONTAINS
       LOGICAL                                            :: all_terms, do_multipoles, full_nl, &
                                                             shell_present
       LOGICAL, ALLOCATABLE, DIMENSION(:)                 :: is_shell_kind
+      !FI - CHANGE - surface hopping flag and DSF parameters
+      LOGICAL                                            :: do_fssh
+      REAL(KIND=dp)                                      :: rcut
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: ei_interaction_cutoffs_dsf
+      !FI - END CHANGE
       REAL(KIND=dp) :: alpha, beta, beta_a, beta_b, energy, etot, fac_ei, fac_kind, fac_vdw, &
          fscalar, mm_radius_a, mm_radius_b, qcore_a, qcore_b, qeff_a, qeff_b, qshell_a, qshell_b, &
          rab2, rab2_com, rab2_max
@@ -136,9 +142,13 @@ CONTAINS
                                 rshell_last_update_pbc=rshell_last_update_pbc, &
                                 rcore_last_update_pbc=rcore_last_update_pbc, &
                                 ij_kind_full_fac=ij_kind_full_fac)
+      !FI - CHANGE - also get DSF cutoffs, surface hopping flag and rcut
       CALL ewald_env_get(ewald_env, alpha=alpha, ewald_type=ewald_type, &
                          do_multipoles=do_multipoles, &
-                         interaction_cutoffs=ei_interaction_cutoffs)
+                         interaction_cutoffs=ei_interaction_cutoffs, &
+                         interaction_cutoffs_dsf=ei_interaction_cutoffs_dsf, &
+                         do_fssh=do_fssh, rcut=rcut)
+      !FI - END CHANGE
 
       ! Initializing the potential energy, pressure tensor and force
       pot_nonbond = 0.0_dp
@@ -205,7 +215,9 @@ CONTAINS
 !$OMP                    SHARED(rcore_last_update_pbc,rshell_last_update_pbc) &
 !$OMP                    SHARED(f_nonbond,fcore_nonbond,fshell_nonbond,logger) &
 !$OMP                    SHARED(ewald_type,pot_nonbond,pv_nonbond,atprop_env) &
-!$OMP                    SHARED(is_shell_kind,mm_radius,qcore,qeff,qshell)
+!$OMP                    SHARED(is_shell_kind,mm_radius,qcore,qeff,qshell) &
+!$OMP                    SHARED(do_fssh,rcut,ei_interaction_cutoffs_dsf)
+            !FI - CHANGE - do_fssh, rcut, ei_interaction_cutoffs_dsf added to SHARED clause above
             IF (use_virial) pv_thread(:, :) = 0.0_dp
 !$OMP           DO
             Pairs: DO ipair = istart, iend
@@ -240,6 +252,9 @@ CONTAINS
                IF (do_multipoles .OR. (.NOT. fist_nonbond_env%do_electrostatics)) THEN
                   fac_ei = 0.0_dp
                END IF
+               !FI - CHANGE - electrostatics are computed by surface hopping code instead
+               IF (do_fssh) fac_ei = 0.0_dp
+               !FI - END CHANGE
                IF (ipair <= neighbor_kind_pair%nscale) THEN
                   fac_ei = fac_ei*neighbor_kind_pair%ei_scale(ipair)
                   fac_vdw = fac_vdw*neighbor_kind_pair%vdw_scale(ipair)
@@ -495,9 +510,13 @@ CONTAINS
                      END IF
                      IF (fac_ei > 0) THEN
                         ! note that potential_coulomb increments fscalar
+                        !FI - CHANGE - pass DSF cutoff and rcut (needed when EWALD_TYPE DSF)
                         energy = potential_coulomb(rab2, fscalar, fac_ei*qeff_a*qeff_b, &
                                                    ewald_type, alpha, beta, &
-                                                   ei_interaction_cutoffs(3, kind_a, kind_b))
+                                                   ei_interaction_cutoffs(3, kind_a, kind_b), &
+                                                   dsf_cutoff=ei_interaction_cutoffs_dsf(kind_a, kind_b), &
+                                                   rc=rcut)
+                        !FI - END CHANGE
                         etot = etot + energy
                      END IF
                      CALL add_force_nonbond(fatom_a, fatom_b, pv, fscalar, rab, use_virial)
@@ -1079,5 +1098,197 @@ CONTAINS
       END IF
 
    END SUBROUTINE bonded_correct_gaussian_low_sh
+
+!FI - CHANGE
+! *****************************************************************************
+!> \brief corrects electrostatics for bonded terms for surface hopping
+!>        electrostatics.
+!> \param fist_nonbond_env ...
+!> \param atomic_kind_set ...
+!> \param particle_set ...
+!> \param ewald_env ...
+!> \param v_bonded_corr ...
+!> \param pv_bc ...
+!> \param shell_particle_set ...
+!> \param core_particle_set ...
+!> \param atprop_env ...
+!> \param cell ...
+!> \param use_virial ...
+!> \history Copied from the original `bonded_correct_gaussian` SR
+!> \author Matt
+! *****************************************************************************
+  SUBROUTINE bonded_correct_gaussian_fssh(fist_nonbond_env, atomic_kind_set, &
+                                          particle_set, ewald_env, e_per_at, &
+                                          cell, force_out)
+
+    TYPE(fist_nonbond_env_type), POINTER        :: fist_nonbond_env
+    TYPE(atomic_kind_type), POINTER             :: atomic_kind_set( : )
+    TYPE(particle_type), POINTER                :: particle_set( : )
+    TYPE(ewald_environment_type), POINTER       :: ewald_env
+    REAL(KIND=dp), DIMENSION(:), INTENT(OUT)    :: e_per_at
+    TYPE(cell_type), POINTER                    :: cell
+    REAL(KIND=dp), INTENT(OUT)                  :: force_out(:,:)
+
+    INTEGER :: atom_a, atom_b, handle, iend, igrp, ilist, &
+      ipair, istart, kind_a, kind_b, npairs
+
+    CHARACTER(LEN=*), PARAMETER :: routineN = 'bonded_correct_gaussian_fssh'
+      
+    INTEGER, DIMENSION(:, :), POINTER        :: list
+    REAL(KIND=dp)                            :: alpha, const, fac_cor, &
+                                                fac_ei, qcore_a, qcore_b, &
+                                                qeff_a, qeff_b
+    REAL(KIND=dp), DIMENSION(3)              :: rca, rcb
+    REAL(KIND=dp), DIMENSION(:, :), POINTER  :: ij_kind_full_fac
+    REAL(KIND=dp)                            :: v_bonded_corr
+    TYPE(atomic_kind_type), POINTER          :: atomic_kind
+    TYPE(fist_neighbor_type), POINTER        :: nonbonded
+    TYPE(neighbor_kind_pairs_type), POINTER  :: neighbor_kind_pair
+    TYPE(pair_potential_pp_type), POINTER    :: potparm, potparm14
+    TYPE(pair_potential_single_type), &
+      POINTER                                :: pot
+
+    CALL timeset(routineN,handle)
+
+    ! Initializing values
+    v_bonded_corr = 0.0_dp
+    e_per_at = 0.0_dp
+
+    CALL fist_nonbond_env_get(fist_nonbond_env, nonbonded=nonbonded, &
+         potparm14=potparm14, potparm=potparm, &
+         ij_kind_full_fac=ij_kind_full_fac)
+    CALL ewald_env_get(ewald_env, alpha=alpha)
+    ! Defining the constants
+    const = 2.0_dp*alpha*oorootpi
+
+    CPASSERT(ASSOCIATED(fist_nonbond_env%charges))
+
+    Lists: DO ilist=1,nonbonded%nlists
+       neighbor_kind_pair => nonbonded%neighbor_kind_pairs(ilist)
+       npairs = neighbor_kind_pair%nscale
+       IF (npairs==0) CYCLE
+       list => neighbor_kind_pair%list
+       Kind_Group_Loop: DO igrp = 1, neighbor_kind_pair%ngrp_kind
+          istart = neighbor_kind_pair%grp_kind_start(igrp)
+          IF (istart > npairs) THEN
+             EXIT
+          END IF
+          iend = MIN(npairs,neighbor_kind_pair%grp_kind_end(igrp))
+
+          Pairs: DO ipair = istart, iend
+             atom_a = list(1,ipair)
+             atom_b = list(2,ipair)
+             ! Get actual atomic kinds, since atom_a is not always of
+             ! kind_a and atom_b of kind_b, ie. they might be swapped.
+             kind_a = particle_set(atom_a)%atomic_kind%kind_number
+             kind_b = particle_set(atom_b)%atomic_kind%kind_number
+
+             pot => potparm%pot(kind_a,kind_b)%pot
+
+             ! Determine the scaling factors
+             fac_ei = ij_kind_full_fac(kind_a, kind_b)
+             IF (ipair <= neighbor_kind_pair%nscale) &
+                fac_ei = fac_ei*neighbor_kind_pair%ei_scale(ipair)
+
+             ! The amount of correction is related to the
+             ! amount of scaling as follows:
+             fac_cor = 1.0_dp - fac_ei
+             IF (fac_cor <= 0.0_dp) CYCLE
+
+             ! Parameters for kind a
+             atomic_kind => atomic_kind_set(kind_a)
+             qeff_a=fist_nonbond_env%charges(atom_a)
+             qcore_a = qeff_a
+             rca = particle_set(atom_a)%r
+
+             ! Parameters for kind b
+             atomic_kind => atomic_kind_set(kind_b)
+             qeff_b=fist_nonbond_env%charges(atom_b)
+             qcore_b = qeff_b
+             rcb = particle_set(atom_b)%r
+
+             ! First part: take care of core/ion-core/ion correction
+             ! correct for ion-ion interaction
+             CALL bonded_correct_gaussian_low_fssh(rca, rcb, cell,  &
+                              v_bonded_corr, alpha, qeff_a, qeff_b, &
+                              const, fac_cor,                       &
+                              fi_out=force_out(:, atom_a),          &
+                              fj_out=force_out(:, atom_b)         )
+
+             e_per_at(atom_a) = e_per_at(atom_a) + v_bonded_corr
+
+          END DO Pairs
+       END DO Kind_Group_Loop
+    END DO Lists
+
+    CALL timestop(handle)
+
+  END SUBROUTINE bonded_correct_gaussian_fssh
+! *****************************************************************************
+!> \brief ...
+!> \param r1 ...
+!> \param r2 ...
+!> \param cell ...
+!> \param v_bonded_corr ...
+!> \param particle_set1 ...
+!> \param particle_set2 ...
+!> \param i ...
+!> \param j ...
+!> \param shell_adiabatic ...
+!> \param alpha ...
+!> \param q1 ...
+!> \param q2 ...
+!> \param const ...
+!> \param fac_cor ...
+!> \param pv_bc ...
+!> \param atprop_env ...
+!> \param use_virial ...
+!> \par History
+!>      Splitted routines to clean and to fix a bug with the tensor whose
+!>      original definition was not correct for PBC..
+!> \author Matt Ellis (originally Teodoro Laino)
+! *****************************************************************************
+  SUBROUTINE bonded_correct_gaussian_low_fssh(r1, r2, cell, vbc, alpha, q1,   &
+                                              q2, const, fac_cor, fi_out, fj_out)
+
+    REAL(KIND=dp), DIMENSION(3)              :: r1, r2
+    TYPE(cell_type), POINTER                 :: cell
+    REAL(KIND=dp), INTENT(OUT)               :: vbc
+    REAL(KIND=dp), INTENT(IN)                :: alpha, q1, q2, const, fac_cor
+    REAL(KIND=dp), INTENT(OUT)               :: fi_out(3), fj_out(3)
+
+    REAL(KIND=dp), PARAMETER :: ac1 = 0.254829592_dp, ac2 = -0.284496736_dp, &
+      ac3 = 1.421413741_dp, ac4 = -1.453152027_dp, ac5 = 1.061405429_dp, &
+      pc = 0.3275911_dp
+
+    REAL(KIND=dp)                            :: arg, dij, e_arg_arg, errf, &
+                                                fscalar, idij, rijsq, tc
+    REAL(KIND=dp), DIMENSION(3)              :: rij, fij
+
+    rij = r1 - r2
+    rij = pbc(rij,cell)
+    rijsq = rij(1)*rij(1) + rij(2)*rij(2) + rij(3)*rij(3)
+    idij = 1.0_dp/SQRT(rijsq)
+    dij = rijsq*idij
+    arg = alpha*dij
+    e_arg_arg = EXP(-arg**2)
+    tc = 1.0_dp/(1.0_dp + pc*arg)
+
+    ! Defining errf=1-erfc
+    errf = 1.0_dp - ((((ac5*tc + ac4)*tc + ac3)*tc + ac2)*tc + ac1)*tc*e_arg_arg
+
+    ! Getting the potential
+    vbc = -q1*q2*idij*errf*fac_cor
+
+    ! Subtracting the force from the total force
+    fscalar = q1*q2*idij**2*(idij*errf - const*e_arg_arg)*fac_cor
+
+    fij = fscalar*rij
+    fi_out(:) = fi_out(:) - fij(:)
+    fj_out(:) = fj_out(:) + fij(:)
+
+  END SUBROUTINE bonded_correct_gaussian_low_fssh
+  !FI - END CHANGE
+
 
 END MODULE fist_nonbond_force
