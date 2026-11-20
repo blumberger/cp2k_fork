@@ -59,12 +59,17 @@ MODULE integrator
    USE extended_system_types,           ONLY: npt_info_type
    USE force_env_methods,               ONLY: force_env_calc_energy_force
    USE force_env_types,                 ONLY: force_env_get,&
-                                              force_env_type
+                                              force_env_type,&
+                                              use_mixed_force !FI - CHANGE
    USE global_types,                    ONLY: global_environment_type
    USE input_constants,                 ONLY: ehrenfest,&
                                               npe_f_ensemble,&
                                               npe_i_ensemble,&
-                                              npt_ia_ensemble
+                                              npt_ia_ensemble,&
+                                              mix_adiab !FI - CHANGE
+   USE input_section_types,             ONLY: section_vals_get_subs_vals,& !FI - CHANGE
+                                              section_vals_type,&
+                                              section_vals_val_get
    USE integrator_utils,                ONLY: &
         allocate_old, allocate_tmp, damp_v, damp_veps, deallocate_old, get_s_ds, &
         old_variables_type, rattle_roll_setup, set, tmp_variables_type, update_dealloc_tmp, &
@@ -121,6 +126,14 @@ MODULE integrator
    USE thermostat_types,                ONLY: thermostat_type
    USE virial_methods,                  ONLY: virial_evaluate
    USE virial_types,                    ONLY: virial_type
+   !FI - CHANGE
+   USE md_ener_types,                   ONLY: md_ener_type,&
+                                              zero_md_ener
+   USE sh_types,                        ONLY: sh_env_type
+   USE non_adiabatic_utils,             ONLY: apply_decoherence, &
+                                              check_hop_attempt, &
+                                              total_momentum
+   !FI - END CHANGE
 #include "../base/base_uses.f90"
 
    IMPLICIT NONE
@@ -519,6 +532,11 @@ CONTAINS
       TYPE(thermostat_type), POINTER                     :: thermostat_coeff, thermostat_shell
       TYPE(tmp_variables_type), POINTER                  :: tmp
       TYPE(virial_type), POINTER                         :: virial
+      !FI - CHANGE
+      INTEGER                                            :: mixing_type
+      TYPE(section_vals_type), POINTER                   :: mixed_section, force_env_section
+      LOGICAL                                            :: do_fssh
+      !FI - CHANGE
 
       NULLIFY (thermostat_coeff, tmp)
       NULLIFY (electrons)
@@ -628,31 +646,126 @@ CONTAINS
             CALL propagation_step(force_env%qs_env, rtp, dft_control%rtp_control)
          END IF
 
-         ![NB] let nve work with force mixing which does not have consistent energies and forces
-         CALL force_env_calc_energy_force(force_env, require_consistent_energy_force=.FALSE.)
-
-         ! Report-only mode (&ELECTRONS F) under NVE: refresh the Fermi level and the
-         ! work function from the freshly converged density, so that every .cpcont
-         ! line reports the current step rather than the step-0 values. Full mode
-         ! cannot reach here: it is refused unless the ensemble is NVT or LANGEVIN.
-         IF (ASSOCIATED(electrons)) THEN
-            CALL qs_electrons_compute_workfunction(force_env, electrons%potential_average_axis, &
-                                                   electrons%potential_average_min, &
-                                                   electrons%potential_average_max, &
-                                                   electrons%current_fermi_level_eV, &
-                                                   electrons%current_workfunction)
+         !FI - CHANGE - check if FSSH is called
+         do_fssh = .FALSE.
+         IF (force_env%in_use .EQ. use_mixed_force) THEN
+            CALL force_env_get(force_env=force_env, &
+                               force_env_section=force_env_section)
+            mixed_section => section_vals_get_subs_vals(force_env_section, "MIXED")
+            CALL section_vals_val_get(mixed_section, "MIXING_TYPE", i_val=mixing_type)
+            IF (mixing_type .EQ. mix_adiab) do_fssh = .TRUE.
          END IF
+         !FI - END CHANGE
 
-         IF (ehrenfest_md) THEN
-            CALL rt_prop_output(force_env%qs_env, ehrenfest, delta_iter=force_env%qs_env%rtp%delta_iter)
+         !FI - CHANGE
+         !get forces from FSSH or Ehrenfest
+         IF (do_fssh) THEN
+            !We save the velocities for the first timestep, to estimate the
+            !position at t-2dt in propagate_namd_first_step (see
+            !explaination is adiab_fssh_routines
+            !print *, "V1", tmp%vel(1,:)  ! This is half time velocity
+            IF (itimes .GE. 1) THEN
+               force_env%mixed_env%sh_env%velocities_tp = tmp%vel ! SG: This is half time velocity
+               !is never actually used during propagation time except for EFH
+               ! where is used to determine if a hop would
+               ! be forbidden
+            END IF
+
+            ! 1. Calculate the forces, Hamiltonian, propagate the wf and try to
+            !    hop. If we attempt to hop, we also calculate the forces in the
+            !    new state.
+            CALL force_env_calc_energy_force(force_env, require_consistent_energy_force=.FALSE., &
+                                             itimes=itimes)
+            IF (ehrenfest_md) THEN
+               CALL rt_prop_output(force_env%qs_env, ehrenfest, delta_iter=force_env%qs_env%rtp%delta_iter)
+            END IF
+
+            ! Metadynamics
+            CALL metadyn_integrator(force_env, itimes, tmp%vel)
+            ! Velocity Verlet (second part): update half time velocity to
+            ! final time
+            ! 2. Update the velocities with the forces in the active
+            !    state, even if we attempt to hop
+            CALL vv_second(tmp, atomic_kind_set, local_particles, particle_set, &
+                           core_particle_set, shell_particle_set, nparticle_kind, shell_adiabatic, dt)
+            !Velocities tmp%vel(:,:) are now updated to final t+dt time and
+            !consistently used for energy rescaling and decoherence
+
+            ! 3. Check if an attempted hop is successuful or not
+            IF (force_env%mixed_env%sh_env%attempt_hop) THEN
+               PRINT *, "FOBSH| Active state before the attempt to hop:", force_env%mixed_env%sh_env%active_state
+               CALL check_hop_attempt(tmp%vel, atomic_kind_set, nparticle_kind, local_particles, force_env)
+               IF (force_env%mixed_env%sh_env%successful_hop) THEN
+                  ! If successful, we call again this subroutine to update the
+                  ! forces. It is necessary to proceed like that to apply the
+                  ! constraint.
+                  CALL force_env_calc_energy_force(force_env, require_consistent_energy_force=.FALSE., &
+                                                   itimes=itimes)
+               END IF
+               PRINT *, "FOBSH| Active state after the attempt to hop:", force_env%mixed_env%sh_env%active_state
+            END IF
+            ! 4.Apply the decoherence
+            IF (force_env%mixed_env%sh_env%do_deco) THEN
+               !> here we decohere the WF onto the active state  , that could be a new one in case of successful hop
+               CALL apply_decoherence(itimes, tmp%vel, force_env, local_particles, nparticle_kind, atomic_kind_set)
+            END IF
+
+            ! 5. Check if it's trivial crossing (only for printing purpose)
+            !    Probably I would need to check the overalp here
+            CALL adiab_overlap_check(force_env%mixed_env%sh_env)
+            ! 6. Update all variables for the next time step.
+            force_env%mixed_env%sh_env%C_t = force_env%mixed_env%sh_env%C_tp
+            force_env%mixed_env%sh_env%H_t = force_env%mixed_env%sh_env%H_tp
+            force_env%mixed_env%sh_env%diabatic_nace_t = force_env%mixed_env%sh_env%diabatic_nace_tp
+            force_env%mixed_env%sh_env%E_t = force_env%mixed_env%sh_env%E_tp
+            force_env%mixed_env%sh_env%old_state = force_env%mixed_env%sh_env%active_state
+            force_env%mixed_env%sh_env%active_state = -1
+            force_env%mixed_env%sh_env%new_state = -1
+            force_env%mixed_env%sh_env%successful_hop = .FALSE.
+            force_env%mixed_env%sh_env%attempt_hop = .FALSE.
+
+            IF (force_env%mixed_env%sh_env%aom_couplings_keyword) THEN
+               IF (.NOT. force_env%mixed_env%sh_env%no_diab_nace) THEN
+                  force_env%mixed_env%sh_env%Stmtm = force_env%mixed_env%sh_env%Stt
+                  force_env%mixed_env%sh_env%Sttm = force_env%mixed_env%sh_env%Stpt
+                  force_env%mixed_env%sh_env%Stmt = force_env%mixed_env%sh_env%Sttp
+               END IF
+               force_env%mixed_env%sh_env%Stt = force_env%mixed_env%sh_env%Stptp
+            END IF
+
+            force_env%mixed_env%sh_env%ctin_t = force_env%mixed_env%sh_env%ctin
+            !FI - this subroutine has disappeared in the vanilla CP2K nve integrator, investigate later
+            CALL total_momentum(tmp%vel, atomic_kind_set, nparticle_kind, local_particles)
+
+         !FI - CHANGE - inserted CP2K vanilla (master) code into this conditional
+         ELSE
+            ![NB] let nve work with force mixing which does not have consistent energies and forces
+            CALL force_env_calc_energy_force(force_env, require_consistent_energy_force=.FALSE.)
+
+            ! Report-only mode (&ELECTRONS F) under NVE: refresh the Fermi level and the
+            ! work function from the freshly converged density, so that every .cpcont
+            ! line reports the current step rather than the step-0 values. Full mode
+            ! cannot reach here: it is refused unless the ensemble is NVT or LANGEVIN.
+            IF (ASSOCIATED(electrons)) THEN
+               CALL qs_electrons_compute_workfunction(force_env, electrons%potential_average_axis, &
+                                                      electrons%potential_average_min, &
+                                                      electrons%potential_average_max, &
+                                                      electrons%current_fermi_level_eV, &
+                                                      electrons%current_workfunction)
+            END IF
+
+            IF (ehrenfest_md) THEN
+               CALL rt_prop_output(force_env%qs_env, ehrenfest, delta_iter=force_env%qs_env%rtp%delta_iter)
+            END IF
+
+            ! Metadynamics
+            CALL metadyn_integrator(force_env, itimes, tmp%vel)
+
+            ! Velocity Verlet (second part)
+            CALL vv_second(tmp, atomic_kind_set, local_particles, particle_set, &
+                           core_particle_set, shell_particle_set, nparticle_kind, shell_adiabatic, dt)
          END IF
-
-         ! Metadynamics
-         CALL metadyn_integrator(force_env, itimes, tmp%vel)
-
-         ! Velocity Verlet (second part)
-         CALL vv_second(tmp, atomic_kind_set, local_particles, particle_set, &
-                        core_particle_set, shell_particle_set, nparticle_kind, shell_adiabatic, dt)
+         !FI - END CHANGE
 
          IF (simpar%constraint) CALL rattle_control(gci, local_molecules, molecule_set, &
                                                     molecule_kind_set, particle_set, tmp%vel, dt, simpar%shake_tol, &
@@ -694,6 +807,131 @@ CONTAINS
                            local_particles, virial, para_env)
 
    END SUBROUTINE nve
+
+!FI - CHANGE
+  SUBROUTINE adiab_overlap_check(sh_env)
+    TYPE(sh_env_type)                           :: sh_env
+    REAL(KIND=dp), dimension(:), allocatable    :: overlaps, abs_array
+    integer                                     :: mat, j, res_mod, state, &
+                                                     past_state
+    REAL(KIND=dp)                               :: sum_ov, max_val, resid
+    LOGICAL                                     :: overlap_over_thresh, debug
+    REAL(KIND=dp)                               :: max1, max2
+
+     mat = SIZE(sh_env%H_tp, 1)
+
+     allocate(overlaps(2*mat))
+     ALLOCATE(abs_array(mat))
+     overlaps = 0.0D0
+
+     past_state = sh_env%old_state
+
+     overlaps(1) = abs(sh_env%adiab_overlap(sh_env%active_state, past_state))**2
+
+     overlap_over_thresh = .False.
+
+     if ( overlaps(1) .gt. 0.5) then
+         overlap_over_thresh = .True.
+     else
+        print*, "FOBSH| Possible trivial crossing"
+        sum_ov = overlaps(1)
+        do j =2, 2*mat  !I want to be sure to count all the states
+           res_mod = ((-1)**(modulo(j ,2)))*(j/2)   !this is +1,-1,+2,-2
+           state = sh_env%active_state+res_mod
+           !two conditions in case state is negative or is larger than mat
+           if (state .le. 0 .or. state .gt. mat) then
+              cycle
+           else
+              overlaps(j) = abs(sh_env%adiab_overlap(past_state, state))**2
+           end if
+           max_val = maxval(overlaps(:))
+           sum_ov = sum_ov +  overlaps(j)
+           resid = 1.0D0 - sum_ov
+           if (resid .gt. max_val) then
+               cycle
+           else
+               if (max_val .le. 0.5) then
+                  print *, "WARNING: MORE THAN TWO STATES CROSS"
+               end if
+               exit
+           end if
+        end do
+     end if
+
+
+      debug = .TRUE.
+      if (.not. sh_env%attempt_hop) then
+          if (overlap_over_thresh) then
+             print*, "FOBSH| CASE1: no hop and no trivial crossing"
+          else                      !do j=1, mat
+                      !   print*, sh_env%C_t(j,past_state), sh_env%C_tp(j, sh_env%active_state)
+                      !enddo
+             print*, "FOBSH| CASE2: no hop and maybe a crossing, final overlap is :", overlaps(1)
+             print*, "FOBSH| We were localized on molecule", maxloc(abs(sh_env%C_t(:,past_state)))
+             print*, "FOBSH| And now on molecule", maxloc(abs(sh_env%C_tp(:, sh_env%active_state)))
+             IF (debug) THEN
+                abs_array(1:1) = maxloc(abs(sh_env%C_t(:,past_state)))
+                max1 = abs_array(1)
+                abs_array(1:1) = maxloc(abs(sh_env%C_tp(:,sh_env%active_state)))
+                max2 = abs_array(1)
+                IF ( ABS(max1 - max2).GT.1 ) THEN
+                   print*, "Before,    After"
+                   print*, past_state, sh_env%active_state
+                   !> print active state before and after reordering
+                   !do j=1, mat
+                   !   print*, sh_env%C_t(j,past_state), sh_env%C_tp(j, sh_env%active_state)
+                   !enddo
+                ENDIF
+             ENDIF
+          end if
+      else
+          if(.not. sh_env%successful_hop) then
+            if (.not. overlap_over_thresh) then
+                print*, "FOBSH| CASE3: rejected hop and maybe a crossing, final overlap is :", overlaps(1)
+                print*, "FOBSH| We were localized on molecule", maxloc(abs(sh_env%C_t(:,past_state)))
+                print*, "FOBSH| And now on molecule", maxloc(abs(sh_env%C_tp(:, sh_env%active_state)))
+                IF (debug) THEN
+                   abs_array(1:1) = maxloc(abs(sh_env%C_t(:,past_state)))
+                   max1 = abs_array(1)
+                   abs_array(1:1) = maxloc(abs(sh_env%C_tp(:,sh_env%active_state)))
+                   max2 = abs_array(1)
+                   IF ( ABS(max1 - max2).GT.1 ) THEN
+                      print*, "Before,    After"
+                      print*, past_state, sh_env%active_state
+                      !do j=1, mat
+                      !   print*, sh_env%C_t(j,past_state), sh_env%C_tp(j, sh_env%active_state)
+                      !enddo
+                   ENDIF
+                ENDIF
+            else
+                print*, "FOBSH| CASE4: rejected hop and good overlap"
+            end if
+         else
+           if (.not. overlap_over_thresh) then
+                print*, "FOBSH| CASE5: successful hop and maybe a crossing, final overlap is :", overlaps(1)
+                print*, "FOBSH| We were localized on molecule", maxloc(abs(sh_env%C_t(:,past_state)))
+                print*, "FOBSH| And now on molecule", maxloc(abs(sh_env%C_tp(:, sh_env%active_state)))
+                IF (debug) THEN
+                   abs_array(1:1) = maxloc(abs(sh_env%C_t(:,past_state)))
+                   max1 = abs_array(1)
+                   abs_array(1:1) = maxloc(abs(sh_env%C_tp(:,sh_env%active_state)))
+                   max2 = abs_array(1)
+                   IF ( ABS(max1 - max2).GT.1 ) THEN
+                      print*, "Before,    After"
+                      print*, past_state, sh_env%active_state
+                   ENDIF
+                ENDIF
+           else
+                print*, "FOBSH| CASE6: successful hop and good overlap"
+           end if
+         end if
+      end if
+
+    deallocate(overlaps)
+    deallocate(abs_array)
+
+END SUBROUTINE adiab_overlap_check
+!FI - END CHANGE
 
 ! **************************************************************************************************
 !> \brief simplest version of the isokinetic gaussian thermostat
