@@ -858,7 +858,13 @@ MODULE input_constants
                                                mix_restrained = 704, &
                                                mix_generic = 705, &
                                                mix_mymix = 706, &
-                                               mix_cdft = 707
+                                               mix_cdft = 707, &
+
+   !FI - CHANGE
+   !> To create a new way to combine the force
+   !> To get the adiabatic force                  
+                                               mix_adiab=708              
+   !FI - END CHANGE
 
    ! cost models for distribution 2d
    INTEGER, PARAMETER, PUBLIC               :: model_block_count = 453, &
