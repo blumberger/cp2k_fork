@@ -913,6 +913,7 @@ list(
   semi_empirical_utils.F
   #FI - CHANGE
   sh_initialization.F
+  sh_main.F
   sh_types.F
   #FI - END CHANGE
   simpar_types.F
