@@ -44,7 +44,10 @@ MODULE fist_force
    USE fist_efield_types,               ONLY: fist_efield_type
    USE fist_energy_types,               ONLY: fist_energy_type
    USE fist_environment_types,          ONLY: fist_env_get,&
-                                              fist_environment_type
+                                              fist_environment_type,&
+                                              !FI - CHANGE
+                                              fist_env_set
+                                              !FI - END CHANGE
    USE fist_intra_force,                ONLY: force_intra_control
    USE fist_neighbor_list_control,      ONLY: list_control
    USE fist_nonbond_env_types,          ONLY: fist_nonbond_env_type
@@ -53,21 +56,30 @@ MODULE fist_force
    USE fist_pol_scf,                    ONLY: fist_pol_evaluate
    USE input_constants,                 ONLY: do_fist_pol_none
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
-                                              section_vals_type
+                                              section_vals_type,&
+                                              !FI - CHANGE
+                                              section_vals_val_get
+                                              !FI - END CHANGE
    USE kinds,                           ONLY: dp
    USE manybody_eam,                    ONLY: density_nonbond
    USE manybody_potential,              ONLY: energy_manybody,&
                                               force_nonbond_manybody
    USE message_passing,                 ONLY: mp_para_env_type
    USE molecule_kind_types,             ONLY: molecule_kind_type
-   USE molecule_types,                  ONLY: molecule_type
+   USE molecule_types,                  ONLY: molecule_type,&
+                                              !FI - CHANGE
+                                              get_molecule
+                                              !FI - END CHANGE
    USE multipole_types,                 ONLY: multipole_type
    USE particle_types,                  ONLY: particle_type
    USE pme,                             ONLY: pme_evaluate
    USE pw_poisson_types,                ONLY: do_ewald_ewald,&
                                               do_ewald_none,&
                                               do_ewald_pme,&
-                                              do_ewald_spme
+                                              do_ewald_spme,&
+                                              !FI - CHANGE
+                                              do_ewald_dsf
+                                              !FI - END CHANGE
    USE shell_potential_types,           ONLY: shell_kind_type
    USE spme,                            ONLY: spme_evaluate
    USE virial_types,                    ONLY: virial_type
@@ -150,9 +162,18 @@ CONTAINS
       TYPE(particle_type), DIMENSION(:), POINTER         :: core_particle_set, particle_set, &
                                                             shell_particle_set
       TYPE(section_vals_type), POINTER                   :: force_env_section, mm_section, &
-                                                            print_section
+                                                            print_section, &
+                                                            ener_decomp_section !FI - CHANGE
       TYPE(shell_kind_type), POINTER                     :: shell
       TYPE(virial_type), POINTER                         :: virial
+      !FI - CHANGE
+      INTEGER, DIMENSION(:), POINTER                     :: my_mol_index
+      TYPE(molecule_type), POINTER                       :: molecule   
+      TYPE(molecule_kind_type), POINTER                    :: molecule_kind
+      INTEGER ::  imol, nkind,  nmol_per_kind, first_atom, last_atom,& 
+                atoms_active_region, aoi, count_idx, act_atoms
+      REAL(KIND=dp), ALLOCATABLE, DIMENSION(:, :)        :: forces_intra_aoi
+      !FI - END CHANGE
 
       CALL timeset(routineN, handle)
       NULLIFY (logger)
@@ -181,6 +202,11 @@ CONTAINS
       iw2 = cp_print_key_unit_nr(logger, mm_section, "PRINT%EWALD_INFO", &
                                  extension=".mmLog")
 
+      !FI - CHANGE
+      ener_decomp_section => section_vals_get_subs_vals(force_env_section, &
+                                             "ENERGY_DECOMP")
+      !FI - END CHANGE
+
       CALL fist_env_get(fist_env, ewald_pw=ewald_pw, ewald_env=ewald_env, &
                         local_particles=local_particles, particle_set=particle_set, &
                         atomic_kind_set=atomic_kind_set, molecule_set=molecule_set, &
@@ -195,6 +221,36 @@ CONTAINS
       ! Initialize ewald grids
       CALL init_cell(cell)
       CALL ewald_pw_grid_update(ewald_pw, ewald_env, cell%hmat)
+
+      !FI - CHANGE
+      atoms_active_region = 0
+      IF (ALLOCATED(thermo%pot_list)) THEN
+         CALL section_vals_val_get(ener_decomp_section, "INDEX_MOL_DECOMP",&
+                             i_vals=my_mol_index)
+         !TEST LOOP
+         nkind = SIZE ( molecule_kind_set )
+         MOL: DO ikind = 1, nkind
+            nmol_per_kind = local_molecules % n_el ( ikind )
+            DO imol = 1, nmol_per_kind
+               i = local_molecules % list ( ikind ) % array ( imol )
+               molecule => molecule_set ( i )
+               molecule_kind => molecule % molecule_kind
+               IF (ANY(my_mol_index==i)) THEN
+                  CALL get_molecule ( molecule, first_atom=first_atom, last_atom=last_atom )
+                  atoms_active_region =  atoms_active_region + (last_atom - first_atom + 1)
+               END IF
+            END DO
+         END DO MOL
+         CALL section_vals_val_get(ener_decomp_section, "NUM_ACTIVE_ATOMS", &
+                             i_val=act_atoms)
+         IF (act_atoms /= atoms_active_region) THEN
+            PRINT *, "Atoms in DECOMP section: ", act_atoms
+            PRINT *, "Atoms counted: ", atoms_active_region
+            CPABORT("num_act_atoms incorrect")
+         END IF
+         ALLOCATE(forces_intra_aoi(3, atoms_active_region))
+      END IF
+      !FI - END CHANGE
 
       natoms = SIZE(particle_set)
       nlocal_particles = 0
@@ -319,7 +375,8 @@ CONTAINS
       END IF
 
       ! Get g-space non-bonded forces:
-      IF (ewald_type /= do_ewald_none) THEN
+      !FI - CHANGE - added DSF possibility to conditional
+      IF (ewald_type /= do_ewald_none .AND. ewald_type /= do_ewald_dsf) THEN
          ! Determine size of the forces array
          SELECT CASE (ewald_type)
          CASE (do_ewald_ewald)
@@ -457,26 +514,26 @@ CONTAINS
             END SELECT
          END IF
 
-         ! Subtract the interaction between screening charges. This is a
-         ! correction in real-space and depends on the neighborlists. Therefore
-         ! it is only executed if fist_nonbond_env%do_nonbonded is set.
-         IF (fist_nonbond_env%do_nonbonded) THEN
-            ! Correction for core-shell model
-            IF (shell_present) THEN
-               CALL bonded_correct_gaussian(fist_nonbond_env, atomic_kind_set, &
-                                            local_particles, particle_set, ewald_env, thermo%e_bonded, &
-                                            pv_bc, shell_particle_set=shell_particle_set, &
-                                            core_particle_set=core_particle_set, atprop_env=atprop_env, cell=cell, &
-                                            use_virial=use_virial)
-            ELSE
-               IF (.NOT. do_multipoles) THEN
-                  CALL bonded_correct_gaussian(fist_nonbond_env, &
-                                               atomic_kind_set, local_particles, particle_set, &
-                                               ewald_env, thermo%e_bonded, pv_bc=pv_bc, atprop_env=atprop_env, cell=cell, &
-                                               use_virial=use_virial)
-               END IF
-            END IF
-         END IF
+!         ! Subtract the interaction between screening charges. This is a
+!         ! correction in real-space and depends on the neighborlists. Therefore
+!         ! it is only executed if fist_nonbond_env%do_nonbonded is set.
+!         IF (fist_nonbond_env%do_nonbonded) THEN
+!            ! Correction for core-shell model
+!            IF (shell_present) THEN
+!               CALL bonded_correct_gaussian(fist_nonbond_env, atomic_kind_set, &
+!                                            local_particles, particle_set, ewald_env, thermo%e_bonded, &
+!                                            pv_bc, shell_particle_set=shell_particle_set, &
+!                                            core_particle_set=core_particle_set, atprop_env=atprop_env, cell=cell, &
+!                                            use_virial=use_virial)
+!            ELSE
+!               IF (.NOT. do_multipoles) THEN
+!                  CALL bonded_correct_gaussian(fist_nonbond_env, &
+!                                               atomic_kind_set, local_particles, particle_set, &
+!                                               ewald_env, thermo%e_bonded, pv_bc=pv_bc, atprop_env=atprop_env, cell=cell, &
+!                                               use_virial=use_virial)
+!               END IF
+!            END IF
+!         END IF
 
          IF (.NOT. do_multipoles) THEN
             ! Multipole code has its own printing routine.
@@ -513,22 +570,109 @@ CONTAINS
 
       ! Get intramolecular forces
       IF (PRESENT(debug)) THEN
-         CALL force_intra_control(molecule_set, molecule_kind_set, &
+         !FI - CHANGE
+         IF (ALLOCATED(thermo%pot_list)) THEN
+            CALL force_intra_control(molecule_set, molecule_kind_set, &
                                   local_molecules, particle_set, shell_particle_set, &
                                   core_particle_set, pot_bond, pot_bend, pot_urey_bradley, &
                                   pot_torsion, pot_imptors, pot_opbend, pot_shell, pv_bond, pv_bend, &
                                   pv_urey_bradley, pv_torsion, pv_imptors, pv_opbend, &
                                   debug%f_bond, debug%f_bend, debug%f_torsion, debug%f_ub, &
-                                  debug%f_imptors, debug%f_opbend, cell, use_virial, atprop_env)
-
-      ELSE
-         CALL force_intra_control(molecule_set, molecule_kind_set, &
+                                  debug%f_imptors, debug%f_opbend, cell, use_virial, atprop_env, &
+                                  pot_1_mol_list=thermo%pot_list, ener_decomp_section=ener_decomp_section)
+         ELSE
+            CALL force_intra_control(molecule_set, molecule_kind_set, &
                                   local_molecules, particle_set, shell_particle_set, &
                                   core_particle_set, pot_bond, pot_bend, pot_urey_bradley, &
                                   pot_torsion, pot_imptors, pot_opbend, pot_shell, pv_bond, pv_bend, &
                                   pv_urey_bradley, pv_torsion, pv_imptors, pv_opbend, &
-                                  cell=cell, use_virial=use_virial, atprop_env=atprop_env)
+                                  debug%f_bond, debug%f_bend, debug%f_torsion, debug%f_ub, &
+                                  debug%f_imptors, debug%f_opbend, cell, use_virial, atprop_env, &
+                                  ener_decomp_section=ener_decomp_section)
+         END IF
+         !FI - END CHANGE
+
+      ELSE
+         !FI - END CHANGE
+         IF (ALLOCATED(thermo%pot_list)) THEN
+            CALL force_intra_control(molecule_set, molecule_kind_set, &
+                                  local_molecules, particle_set, shell_particle_set, &
+                                  core_particle_set, pot_bond, pot_bend, pot_urey_bradley, &
+                                  pot_torsion, pot_imptors, pot_opbend, pot_shell, pv_bond, pv_bend, &
+                                  pv_urey_bradley, pv_torsion, pv_imptors, pv_opbend, &
+                                  cell=cell, use_virial=use_virial, atprop_env=atprop_env, &
+                                  pot_1_mol_list=thermo%pot_list, ener_decomp_section=ener_decomp_section)
+         ELSE
+            CALL force_intra_control(molecule_set, molecule_kind_set, &
+                                  local_molecules, particle_set, shell_particle_set, &
+                                  core_particle_set, pot_bond, pot_bend, pot_urey_bradley, &
+                                  pot_torsion, pot_imptors, pot_opbend, pot_shell, pv_bond, pv_bend, &
+                                  pv_urey_bradley, pv_torsion, pv_imptors, pv_opbend, &
+                                  cell=cell, use_virial=use_virial, atprop_env=atprop_env, &
+                                  ener_decomp_section=ener_decomp_section)
+         END IF
       END IF
+
+      !FI - CHANGE
+      ! Store the forces that we need
+      IF (ALLOCATED(thermo%pot_list)) THEN
+        count_idx = 0
+        nkind = SIZE ( molecule_kind_set )
+        DO ikind = 1, nkind
+           nmol_per_kind = local_molecules % n_el ( ikind )
+           DO imol = 1, nmol_per_kind
+               i = local_molecules % list ( ikind ) % array ( imol )
+               molecule => molecule_set ( i )
+               molecule_kind => molecule % molecule_kind
+               IF (ANY(my_mol_index==i)) THEN
+                  CALL get_molecule ( molecule, first_atom=first_atom, last_atom=last_atom )
+                  DO aoi=first_atom, last_atom
+                      count_idx = count_idx + 1
+                      forces_intra_aoi(1, count_idx) = particle_set(aoi)%f(1)
+                      forces_intra_aoi(2, count_idx) = particle_set(aoi)%f(2)
+                      forces_intra_aoi(3, count_idx) = particle_set(aoi)%f(3)
+                  END DO
+               END IF
+           END DO
+        END DO
+      CALL fist_env_set(fist_env=fist_env, intra_forces=forces_intra_aoi)
+      END IF
+      !FI - END CHANGE
+
+      !FI - CHANGE
+      ! We must add the electrostatic covalent screening after we construct the
+      ! forces_intra_aoi array so we don't get the forces mixed up later.
+      ! This only matters for surface hopping.
+      IF (ewald_type /= do_ewald_none .AND. ewald_type /= do_ewald_dsf) THEN
+         ! Subtract the interaction between screening charges. This is a
+         ! correction in real-space and depends on the neighborlists. Therefore
+         ! it is only executed if fist_nonbond_env%do_nonbonded is set.
+         IF(fist_nonbond_env%do_nonbonded)THEN
+            ! Correction for core-shell model
+            IF(shell_present)THEN
+               CALL bonded_correct_gaussian(fist_nonbond_env, atomic_kind_set, &
+                   local_particles, particle_set, ewald_env, thermo%e_bonded, &
+                   pv_bc, shell_particle_set=shell_particle_set, &
+                   core_particle_set=core_particle_set, atprop_env=atprop_env, cell=cell, &
+                   use_virial=use_virial)
+            ELSE
+               IF(.NOT. do_multipoles)THEN
+                  CALL bonded_correct_gaussian(fist_nonbond_env, &
+                      atomic_kind_set, local_particles, particle_set, &
+                      ewald_env, thermo%e_bonded, pv_bc=pv_bc, atprop_env=atprop_env, cell=cell, &
+                      use_virial=use_virial)
+               END IF
+            END IF
+         END IF
+    
+         IF(.NOT. do_multipoles)THEN
+            ! Multipole code has its own printing routine.
+            CALL ewald_print(iw2, pot_nonbond, vg_coulomb, thermo%e_self, thermo%e_neut,&
+                  thermo%e_bonded)
+         END IF
+    
+      END IF
+      !FI - END CHANGE
 
       ! Perform global sum of the intra-molecular (bonded) forces for the core-shell atoms
       IF (shell_present .AND. shell_model_ad) THEN
@@ -776,6 +920,12 @@ CONTAINS
                particle_set(i)%f(3) = f_total(3, i)
             END DO
          END IF
+      CASE (do_ewald_dsf)
+         DO i = 1, natoms
+            particle_set(i)%f(1)= f_total(1, i)
+            particle_set(i)%f(2)= f_total(2, i)
+            particle_set(i)%f(3)= f_total(3, i)
+         END DO
       END SELECT
 
       IF (iw > 0) THEN
@@ -845,6 +995,11 @@ CONTAINS
       CALL print_fist(fist_env, print_section, atomic_kind_set, particle_set, cell)
 
       ! deallocating all local variables
+      !FI - CHANGE
+      IF (ALLOCATED(forces_intra_aoi)) THEN 
+         DEALLOCATE(forces_intra_aoi)
+      END IF
+      !FI - END CHANGE
       IF (ALLOCATED(fg_coulomb)) THEN
          DEALLOCATE (fg_coulomb)
       END IF
