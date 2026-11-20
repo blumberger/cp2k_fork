@@ -35,6 +35,7 @@ list(
   al_system_types.F
   #FI - CHANGE
   aom_overlapfinal.F
+  aom_print.F
   #FI - END CHANGE
   atom_admm_methods.F
   atom_basis.F
