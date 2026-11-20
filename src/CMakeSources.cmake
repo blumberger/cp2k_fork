@@ -36,6 +36,7 @@ list(
   #FI - CHANGE
   aom_overlapfinal.F
   aom_print.F
+  aom_utils.F
   #FI - END CHANGE
   atom_admm_methods.F
   atom_basis.F
