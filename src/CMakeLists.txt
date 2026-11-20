@@ -45,6 +45,9 @@ list(
   almo_scf_qs.F
   almo_scf_types.F
   al_system_types.F
+  #FI - CHANGE
+  aom_overlapfinal.F
+  #FI - END CHANGE
   atom_admm_methods.F
   atom_basis.F
   atom_electronic_structure.F
