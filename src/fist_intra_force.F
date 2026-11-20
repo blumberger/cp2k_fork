@@ -34,6 +34,11 @@ MODULE fist_intra_force
    USE molecule_types,                  ONLY: get_molecule,&
                                               molecule_type
    USE particle_types,                  ONLY: particle_type
+   !FI - CHANGE
+   USE input_section_types,             ONLY: section_vals_type, &
+                                             section_vals_val_get
+   !FI - END CHANGE
+   USE cp_units,                        ONLY: cp_unit_from_cp2k
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -83,7 +88,8 @@ CONTAINS
                                   pot_bond, pot_bend, pot_urey_bradley, pot_torsion, pot_imp_torsion, &
                                   pot_opbend, pot_shell, pv_bond, pv_bend, pv_urey_bradley, pv_torsion, &
                                   pv_imp_torsion, pv_opbend, f_bond, f_bend, f_torsion, f_ub, &
-                                  f_imptor, f_opbend, cell, use_virial, atprop_env)
+                                  f_imptor, f_opbend, cell, use_virial, atprop_env, &
+                                  pot_1_mol_list, ener_decomp_section) !FI - CHANGE
 
       TYPE(molecule_type), POINTER                       :: molecule_set(:)
       TYPE(molecule_kind_type), POINTER                  :: molecule_kind_set(:)
@@ -127,6 +133,18 @@ CONTAINS
       TYPE(torsion_type), POINTER                        :: torsion_list(:)
       TYPE(ub_type), POINTER                             :: ub_list(:)
 
+      !FI - CHANGE, made ener_decomp_section an optional input wrt previous n-SH code
+      REAL(kind=dp), ALLOCATABLE, OPTIONAL                 :: pot_1_mol_list(:)
+      TYPE(section_vals_type), POINTER , OPTIONAL          :: ener_decomp_section
+      INTEGER, DIMENSION(:), POINTER           :: my_mol_index
+      INTEGER                                  :: count_mol, idx
+      REAL(KIND=dp)                            :: pot_bond_1_mol, &  
+                                                pot_shell_1_mol, pot_urey_bradley_1_mol, &
+                                                pot_bend_1_mol, pot_torsion_1_mol, & 
+                                                pot_imp_torsion_1_mol, pot_opbend_1_mol, &
+                                                unit_conv
+      !FI - END CHANGE
+
       CALL timeset(routineN, handle)
       NULLIFY (logger)
       logger => cp_get_default_logger()
@@ -136,6 +154,15 @@ CONTAINS
       IF (PRESENT(f_torsion)) f_torsion = 0.0_dp
       IF (PRESENT(f_imptor)) f_imptor = 0.0_dp
       IF (PRESENT(f_ub)) f_ub = 0.0_dp
+
+      !FI - CHANGE
+      IF (PRESENT(pot_1_mol_list)) THEN
+         CALL section_vals_val_get(ener_decomp_section, "INDEX_MOL_DECOMP",&
+                                  i_vals=my_mol_index)
+      END IF
+      IF (PRESENT(pot_1_mol_list))  pot_1_mol_list(:) = 0.0_dp
+      unit_conv = cp_unit_from_cp2k(1.0_dp, "angstrom")
+      !FI - END CHANGE
 
       pot_bond = 0.0_dp
       pot_bend = 0.0_dp
@@ -148,6 +175,7 @@ CONTAINS
       atener = atprop_env%energy
       IF (atener) ener_a => atprop_env%atener
 
+      count_mol = 0 !FI - CHANGE
       nkind = SIZE(molecule_kind_set)
       MOL: DO ikind = 1, nkind
          nmol_per_kind = local_molecules%n_el(ikind)
@@ -156,6 +184,7 @@ CONTAINS
             i = local_molecules%list(ikind)%array(imol)
             molecule => molecule_set(i)
             molecule_kind => molecule%molecule_kind
+            count_mol = count_mol + 1
             CALL get_molecule_kind(molecule_kind, nbend=nbends, nbond=nbonds, &
                                    nimpr=nimptors, nub=nub, ntorsion=ntorsions, &
                                    nopbend=nopbends, nshell=nshell, &
@@ -165,6 +194,7 @@ CONTAINS
                                    shell_list=shell_list)
 
             CALL get_molecule(molecule, first_atom=first_atom)
+            pot_bond_1_mol = 0.0_dp !FI - CHANGE
 
             BOND: DO ibond = 1, nbonds
                index_a = bond_list(ibond)%a + first_atom - 1
@@ -176,7 +206,12 @@ CONTAINS
                                 bond_list(ibond)%bond_kind%k, &
                                 bond_list(ibond)%bond_kind%cs, &
                                 energy, fscalar)
+
+               !FI - CHANGE
+               pot_bond_1_mol = pot_bond_1_mol + energy
+               !FI - END CHANGE
                pot_bond = pot_bond + energy
+
                IF (atener) THEN
                   ener_a(index_a) = ener_a(index_a) + 0.5_dp*energy
                   ener_a(index_b) = ener_a(index_b) + 0.5_dp*energy
@@ -205,6 +240,7 @@ CONTAINS
 
             END DO BOND
 
+            pot_shell_1_mol = 0.0_dp !FI - CHANGE
             SHELL: DO ishell = 1, nshell
                index_a = shell_list(ishell)%a + first_atom - 1
                index_b = particle_set(index_a)%shell_index
@@ -216,6 +252,11 @@ CONTAINS
                energy = 0.5_dp*(k2_spring + k4_spring*r2/12.0_dp)*r2
                fscalar = k2_spring + k4_spring*r2/6.0_dp
                pot_shell = pot_shell + energy
+
+               !FI - CHANGE
+               pot_shell_1_mol = pot_shell_1_mol + energy
+               !FI - END CHANGE
+
                IF (atener) THEN
                   ener_a(index_a) = ener_a(index_a) + energy
                END IF
@@ -232,6 +273,7 @@ CONTAINS
                END IF
             END DO SHELL
 
+            pot_urey_bradley_1_mol = 0.0_dp !FI - CHANGE
             UREY_BRADLEY: DO ibend = 1, nub
                index_a = ub_list(ibend)%a + first_atom - 1
                index_b = ub_list(ibend)%c + first_atom - 1
@@ -241,6 +283,11 @@ CONTAINS
                                 ub_list(ibend)%ub_kind%r0, &
                                 ub_list(ibend)%ub_kind%k, 0.0_dp, energy, fscalar)
                pot_urey_bradley = pot_urey_bradley + energy
+
+               !FI - CHANGE
+               pot_urey_bradley_1_mol = pot_urey_bradley_1_mol + energy
+               !FI - END CHANGE
+
                IF (atener) THEN
                   ener_a(index_a) = ener_a(index_a) + 0.5_dp*energy
                   ener_a(index_b) = ener_a(index_b) + 0.5_dp*energy
@@ -264,6 +311,7 @@ CONTAINS
 
             END DO UREY_BRADLEY
 
+            pot_bend_1_mol = 0.0_dp !FI - CHANGE
             BEND: DO ibend = 1, nbends
                index_a = bend_list(ibend)%a + first_atom - 1
                index_b = bend_list(ibend)%b + first_atom - 1
@@ -294,6 +342,11 @@ CONTAINS
                                 bend_list(ibend)%bend_kind%legendre, &
                                 g1, g2, g3, energy, fscalar)
                pot_bend = pot_bend + energy
+
+               !FI - CHANGE
+               pot_bend_1_mol = pot_bend_1_mol + energy
+               !FI - END CHANGE
+
                IF (atener) THEN
                   ener_a(index_a) = ener_a(index_a) + energy/3._dp
                   ener_a(index_b) = ener_a(index_b) + energy/3._dp
@@ -322,6 +375,7 @@ CONTAINS
                END IF
             END DO BEND
 
+            pot_torsion_1_mol = 0.0_dp !FI - CHANGE
             TORSION: DO itorsion = 1, ntorsions
                index_a = torsion_list(itorsion)%a + first_atom - 1
                index_b = torsion_list(itorsion)%b + first_atom - 1
@@ -359,6 +413,11 @@ CONTAINS
                                       torsion_list(itorsion)%torsion_kind%m(imul), &
                                       gt1, gt2, gt3, gt4, energy, fscalar)
                   pot_torsion = pot_torsion + energy
+
+                  !FI - CHANGE
+                  pot_torsion_1_mol = pot_torsion_1_mol + energy
+                  !FI - END CHANGE
+
                   IF (atener) THEN
                      ener_a(index_a) = ener_a(index_a) + energy*0.25_dp
                      ener_a(index_b) = ener_a(index_b) + energy*0.25_dp
@@ -394,6 +453,7 @@ CONTAINS
                END DO
             END DO TORSION
 
+            pot_imp_torsion_1_mol = 0.0_dp !FI - CHANGE
             IMP_TORSION: DO itorsion = 1, nimptors
                index_a = impr_list(itorsion)%a + first_atom - 1
                index_b = impr_list(itorsion)%b + first_atom - 1
@@ -429,6 +489,11 @@ CONTAINS
                                        impr_list(itorsion)%impr_kind%phi0, &
                                        gt1, gt2, gt3, gt4, energy, fscalar)
                pot_imp_torsion = pot_imp_torsion + energy
+
+               !FI - CHANGE
+               pot_imp_torsion_1_mol = pot_imp_torsion_1_mol + energy
+               !FI - END CHANGE
+
                IF (atener) THEN
                   ener_a(index_a) = ener_a(index_a) + energy*0.25_dp
                   ener_a(index_b) = ener_a(index_b) + energy*0.25_dp
@@ -463,6 +528,7 @@ CONTAINS
                END IF
             END DO IMP_TORSION
 
+            pot_opbend_1_mol = 0.0_dp !FI - CHANGE
             OPBEND: DO iopbend = 1, nopbends
                index_a = opbend_list(iopbend)%a + first_atom - 1
                index_b = opbend_list(iopbend)%b + first_atom - 1
@@ -491,6 +557,11 @@ CONTAINS
                                   opbend_list(iopbend)%opbend_kind%phi0, &
                                   gt1, gt2, gt3, gt4, energy, fscalar)
                pot_opbend = pot_opbend + energy
+
+               !FI - CHANGE
+               pot_opbend_1_mol = pot_opbend_1_mol + energy
+               !FI - END CHANGE
+
                IF (atener) THEN
                   ener_a(index_a) = ener_a(index_a) + energy*0.25_dp
                   ener_a(index_b) = ener_a(index_b) + energy*0.25_dp
@@ -525,6 +596,19 @@ CONTAINS
                   f_opbend(:, index_d) = f_opbend(:, index_d) + fscalar*gt4
                END IF
             END DO OPBEND
+
+            !FI - CHANGE
+            IF (PRESENT(pot_1_mol_list)) THEN
+               DO idx=1, SIZE(my_mol_index)
+                  IF (my_mol_index(idx) .eq. count_mol) THEN
+                     pot_1_mol_list(idx) = pot_bond_1_mol + pot_shell_1_mol + &
+                     pot_urey_bradley_1_mol + pot_bend_1_mol + pot_torsion_1_mol + &
+                     pot_imp_torsion_1_mol + pot_opbend_1_mol
+                  END IF
+               END DO
+            END IF
+            !FI - END CHANGE
+            
          END DO
       END DO MOL
 
