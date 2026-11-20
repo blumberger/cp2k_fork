@@ -68,8 +68,11 @@ MODULE force_env_methods
                                               opt_dmfet_pot_type,&
                                               opt_embed_pot_type
    USE external_potential_methods,      ONLY: add_external_potential
-   USE fist_environment_types,          ONLY: fist_environment_type
-   USE fist_force,                      ONLY: fist_calc_energy_force
+   USE fist_environment_types,          ONLY: fist_environment_type,&
+                                              !FI - CHANGE
+                                              fist_env_get
+                                              !FI - END CHANGE
+   USE fist_force,                     ONLY: fist_calc_energy_force
    USE force_env_types,                 ONLY: &
         force_env_get, force_env_get_natom, force_env_p_type, force_env_set, force_env_type, &
         use_eip_force, use_embed, use_fist_force, use_ipi, use_mixed_force, use_nnp_force, &
@@ -93,8 +96,11 @@ MODULE force_env_methods
         do_method_lrigpw, do_method_ofgpw, do_method_rigpw, driver_run, ehrenfest, geo_opt_run, &
         mix_cdft, mix_coupled, mix_generic, mix_linear_combination, mix_minimum, mix_restrained, &
         mixed_cdft_serial, mol_dyn_run, use_bazant_eip, use_lenosky_eip, use_stillinger_weber_eip, &
-        use_tersoff_eip
-   USE input_section_types,             ONLY: section_vals_get_subs_vals,&
+        use_tersoff_eip, &
+        !FI - CHANGE_AC (15-12-11): new way to combine the forces to get the adiabatic force
+        mix_adiab
+        !FI - END CHANGE
+   USE input_section_types,            ONLY: section_vals_get_subs_vals,&
                                               section_vals_retain,&
                                               section_vals_type,&
                                               section_vals_val_get
@@ -181,6 +187,41 @@ MODULE force_env_methods
                                               virial_p_type,&
                                               virial_type,&
                                               zero_virial
+   !FI - CHANGE - surface hopping (n-SH) modules
+   !FI - adding site energy subroutines (13-10-26)
+   USE sh_site_energies_methods,        ONLY: add_energies_forces_mem_saver_V2, &
+                                              add_energies_forces, &
+                                              create_ext_press_list, &
+                                              ct_block_energies_forces,&
+                                              multi_block_energies_forces,&
+                                              add_energies_forces_mem_saver, &
+                                              add_coulomb_interactions, &
+                                              single_phase_energies_forces
+   !FI - adding electrostatics subroutines
+   USE pw_poisson_types,                ONLY: do_ewald_none,        &
+                                              do_ewald_ewald,       &
+                                              do_ewald_pme,         &
+                                              do_ewald_spme,        &
+                                              do_ewald_fssh_ewald,  &
+                                              do_ewald_fssh_dsf,    &
+                                              do_ewald_dsf
+   !FI - adding ewald env types
+   USE ewald_environment_types,         ONLY: ewald_environment_type, &
+                                              ewald_env_get, &
+                                              ewald_env_set
+   !FI - adding fist energy type
+   USE fist_energy_types,               ONLY: fist_energy_type
+   !FI - adding molecule types
+   USE molecule_types,                  ONLY: molecule_type,&
+                                              get_molecule
+   !FI - CHANGE_AC (15-12-11): adiabatic force combination
+   USE atomic_kind_list_types,          ONLY: atomic_kind_list_type
+   USE atomic_kind_types,               ONLY: atomic_kind_type,&
+                                              get_atomic_kind,&
+                                              get_atomic_kind_set
+   USE non_adiabatic_methods,           ONLY: adiab_fssh_routines
+   USE distribution_1d_types,           ONLY: distribution_1d_type
+   !FI - END CHANGE
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -214,8 +255,10 @@ CONTAINS
 ! **************************************************************************************************
    RECURSIVE SUBROUTINE force_env_calc_energy_force(force_env, calc_force, &
                                                     consistent_energies, skip_external_control, eval_energy_forces, &
-                                                    require_consistent_energy_force, linres, calc_stress_tensor)
+                                                    require_consistent_energy_force, linres, calc_stress_tensor, itimes)
+                                                    !FI - added itimes to input
 
+      INTEGER, POINTER, OPTIONAL                         :: itimes !CHANGE_AC
       TYPE(force_env_type), POINTER                      :: force_env
       LOGICAL, INTENT(IN), OPTIONAL :: calc_force, consistent_energies, skip_external_control, &
          eval_energy_forces, require_consistent_energy_force, linres, calc_stress_tensor
@@ -243,6 +286,19 @@ CONTAINS
                                                             shell_particles
       TYPE(section_vals_type), POINTER                   :: print_key
       TYPE(virial_type), POINTER                         :: virial
+
+      !FI - Get the itimes information
+      !> Require for the Non Adiabatic Molecular Dynamics
+      INTEGER, POINTER                                   :: my_itimes ! CHANGE_AC
+      INTEGER, TARGET                                    :: zero
+
+      IF (PRESENT(itimes)) THEN
+         my_itimes => itimes
+      ELSE
+         zero = 0
+         my_itimes => zero
+      END IF
+      !> END CHANGE_AC
 
       NULLIFY (logger, virial, subsys, atprop_env, cell)
       logger => cp_get_default_logger()
@@ -311,7 +367,11 @@ CONTAINS
                                          calculate_forces, energy_consistency, linres=linres_run, &
                                          require_consistent_energy_force=require_consistent_energy_force)
          CASE (use_mixed_force)
-            CALL mixed_energy_forces(force_env, calculate_forces)
+            force_env%mixed_env%sh_env%finished_coulomb_step = .FALSE.
+            !FI - CHANGE - my_itimes passed back in for site energy routines
+            CALL mixed_energy_forces(force_env, calculate_forces, my_itimes)
+            !FI - END CHANGE
+            force_env%mixed_env%sh_env%finished_coulomb_step = .FALSE.
          CASE (use_nnp_force)
             CALL nnp_calc_energy_force(force_env%nnp_env, &
                                        calculate_forces)
@@ -1010,7 +1070,14 @@ CONTAINS
       TYPE(nnp_type), OPTIONAL, POINTER                  :: nnp_env
       TYPE(ipi_environment_type), OPTIONAL, POINTER      :: ipi_env
 
+      !FI - CHANGE - needed for surface hopping check
+      INTEGER                                            :: mixing_type
+      !FI - END CHANGE
+
       ALLOCATE (force_env)
+      !FI - CHANGE - init the surface hopping flag
+      force_env%do_fssh = .FALSE.
+      !FI - END CHANGE
       NULLIFY (force_env%fist_env, force_env%qs_env, &
                force_env%para_env, force_env%globenv, &
                force_env%meta_env, force_env%sub_force_env, &
@@ -1074,6 +1141,11 @@ CONTAINS
       IF (PRESENT(mixed_env)) THEN
          CPASSERT(ASSOCIATED(mixed_env))
          CPASSERT(force_env%in_use == 0)
+         !FI - CHANGE - check if we are using surface hopping
+         CALL section_vals_val_get(force_env_section, "MIXED%MIXING_TYPE", &
+                                   i_val=mixing_type)
+         IF (mixing_type == mix_adiab) force_env%do_fssh = .TRUE.
+         !FI - END CHANGE
          force_env%in_use = use_mixed_force
          force_env%mixed_env => mixed_env
       END IF
@@ -1125,10 +1197,13 @@ CONTAINS
 !>       08.17  added DFT embedding [Vladimir Rybkin]
 !> \author Florian Schiffmann
 ! **************************************************************************************************
-   SUBROUTINE mixed_energy_forces(force_env, calculate_forces)
+   !FI - CHANGE - my_itimes argument restored for site energy routines
+   SUBROUTINE mixed_energy_forces(force_env, calculate_forces, my_itimes)
 
       TYPE(force_env_type), POINTER                      :: force_env
       LOGICAL, INTENT(IN)                                :: calculate_forces
+      INTEGER, POINTER                                   :: my_itimes !FI  - for n-SH
+      !FI - END CHANGE
 
       CHARACTER(LEN=default_path_length)                 :: coupling_function
       CHARACTER(LEN=default_string_length)               :: def_error, description, this_error
@@ -1159,6 +1234,50 @@ CONTAINS
       TYPE(virial_p_type), DIMENSION(:), POINTER         :: virials
       TYPE(virial_type), POINTER                         :: loc_virial, virial_mix
 
+      !FI - variables for n-SH initialised here
+      !> CHANGE_AC (15-12-11)
+      !> To create a new way to combine the force
+      !> To get the adiabatic force
+      TYPE(section_vals_type), POINTER                   :: adiab_section, optimization_section
+      TYPE(section_vals_type), POINTER                   :: site_energy_section, recomb_block
+      CHARACTER(LEN=default_string_length)               :: adiab_keyword
+      TYPE(mixed_environment_type), POINTER              :: mixed_env
+      TYPE(atomic_kind_list_type), POINTER               :: atomic_kinds
+      TYPE(distribution_1d_type), POINTER                :: local_particles
+      LOGICAL                                            :: do_speedup_lj, do_speedup_intra
+      !FI - CHANGE - declaration restored for site energy routines
+      REAL(KIND=dp), DIMENSION(:), POINTER               :: my_energies
+      !FI - END CHANGE
+      TYPE(fist_energy_type), POINTER                    :: thermo !CHANGE SAM
+      TYPE(fist_environment_type), POINTER               :: fist_env !CHANGE SAM
+      TYPE(force_env_type), POINTER                      :: my_force_env
+      TYPE(ewald_environment_type), POINTER              :: ewald_env
+      INTEGER                                            :: ewald_type
+      TYPE(molecule_kind_type), DIMENSION(:), POINTER    :: molecule_kind_set
+      TYPE(distribution_1d_type), POINTER                :: local_molecules
+      TYPE(molecule_type), DIMENSION(:), POINTER         :: molecule_set
+      REAL(KIND=dp), ALLOCATABLE                         :: intra_forces(:, :)
+      REAL(KIND=dp), ALLOCATABLE                         :: intra_forces_global(:, :, :)
+      TYPE(section_vals_type), POINTER                   :: energy_decomp_section
+      INTEGER                                            :: ewald_type_init, ES_fist_count, act_atoms
+      INTEGER, DIMENSION(:), POINTER                     :: my_mol_index !CHANGE SG
+      !FI - CHANGE - declarations restored for site energy routines
+      INTEGER, DIMENSION(:, :), ALLOCATABLE              :: full_system_info
+      INTEGER, DIMENSION(:, :), ALLOCATABLE              :: active_system_info
+      LOGICAL, DIMENSION(:), POINTER                     :: ext_pres
+      !FI - END CHANGE
+      LOGICAL                                            :: multistate
+      CHARACTER(LEN=default_string_length)               :: block_type_keyword
+      LOGICAL                                            :: fe_block_keyword, cr_block_keyword
+      REAL(KIND=dp), ALLOCATABLE                         :: energies_1_mol_list(:, :)
+      !FI - CHANGE (rebase onto master) - .TRUE. only if force_eval 1 is FIST with ENERGY_DECOMP,
+      !     so that non-FIST MIXED calculations never dereference thermo
+      LOGICAL                                            :: do_ener_decomp
+
+      NULLIFY (atomic_kinds, local_particles, molecule_set, molecule_kind_set, local_molecules)
+      NULLIFY (thermo, fist_env, my_mol_index)
+      !FI - END CHANGE
+
       logger => cp_get_default_logger()
       CPASSERT(ASSOCIATED(force_env))
       ! Get infos about the mixed subsys
@@ -1168,12 +1287,121 @@ CONTAINS
                          root_section=root_section, &
                          cell=cell_mix)
       CALL cp_subsys_get(subsys=subsys_mix, &
+                         atomic_kinds=atomic_kinds, & !FI - CHANGE
+                         local_particles=local_particles, & !FI - CHANGE
+                         molecule_set=molecule_set, & !FI - CHANGE
+                         molecule_kind_set=molecule_kind_set, & !FI - CHANGE
+                         local_molecules=local_molecules, & !FI - CHANGE
                          particles=particles_mix, &
                          virial=virial_mix, &
                          results=results_mix)
       NULLIFY (map_index, glob_natoms, global_forces, itmplist)
 
       nforce_eval = SIZE(force_env%sub_force_env)
+
+      !FI - SURFACE HOPPING MODIFICATIONS to FORCE ENV INIT
+      !*******************
+      !FI - CHANGE (rebase onto master) - only read thermo if force_eval 1 is a FIST env
+      ! The original n-SH code called fist_env_get on force_eval 1 unconditionally and then
+      ! tested ALLOCATED(thermo%pot_list). For MIXED runs whose first force_eval is not FIST
+      ! (e.g. QS, mixed CDFT) fist_env is not associated, so that would crash standard
+      ! (non surface hopping) MIXED calculations. do_ener_decomp replaces the
+      ! ALLOCATED(thermo%pot_list) tests in this routine; it is .TRUE. only when force_eval 1
+      ! is FIST with ENERGY_DECOMP, so surface hopping runs behave exactly as before.
+      do_ener_decomp = .FALSE.
+      IF (ASSOCIATED(force_env%sub_force_env(1)%force_env)) THEN
+         CALL force_env_get(force_env%sub_force_env(1)%force_env, fist_env=fist_env)
+         IF (ASSOCIATED(fist_env)) THEN
+            CALL fist_env_get(fist_env, thermo=thermo)
+            IF (ASSOCIATED(thermo)) do_ener_decomp = ALLOCATED(thermo%pot_list)
+         END IF
+      END IF
+      !FI - END CHANGE
+
+      ! Set the `do_fssh` in all sub_force_envs.
+      DO iforce_eval = 1, nforce_eval
+         !FI - CHANGE (rebase onto master) - skip force_evals not present on this MPI rank.
+         ! With GROUP_PARTITION a sub_force_env is only associated on the ranks of its group;
+         ! this loop runs for every MIXED calculation, so without the check standard
+         ! (non surface hopping) MIXED runs would dereference a null pointer.
+         IF (.NOT. ASSOCIATED(force_env%sub_force_env(iforce_eval)%force_env)) CYCLE
+         !FI - END CHANGE
+         force_env%sub_force_env(iforce_eval)%force_env%do_fssh = force_env%do_fssh
+      END DO
+
+      !---------------------------------!
+      ! Just for electrostatics in FSSH !
+      !---------------------------------!
+      ! If we are doing a fssh calculation (and the ewald_type isn't set) then
+      ! set the ewald type and change how the electrostatics are calculated.
+      IF (force_env%do_fssh .AND. .NOT. ALLOCATED(force_env%mixed_env%ewald_types)) THEN
+         ALLOCATE (force_env%mixed_env%do_electro_fist_env(nforce_eval))
+         ALLOCATE (force_env%mixed_env%ewald_types(nforce_eval))
+         force_env%mixed_env%do_electro_fist_env = .FALSE.
+
+         ES_fist_count = 0
+         DO iforce_eval = 1, nforce_eval
+            my_force_env => force_env%sub_force_env(iforce_eval)%force_env
+            IF (my_force_env%in_use == use_fist_force) THEN
+               ! use getters to get the data
+               CALL force_env_get(my_force_env, fist_env=fist_env)
+               CALL fist_env_get(fist_env, ewald_env=ewald_env)
+               CALL ewald_env_get(ewald_env, ewald_type=ewald_type)
+               ewald_type_init = ewald_type
+               ! modify ES calc type wth the setters
+               ! Add a flag to tell SH that we'll be using electrostatics later
+               ! (and what type)
+               SELECT CASE (ewald_type)
+               CASE (do_ewald_none)
+                  force_env%mixed_env%ewald_types(iforce_eval) = do_ewald_none
+
+               CASE (do_ewald_fssh_ewald)
+                  force_env%mixed_env%do_electro_fist_env(iforce_eval) = .TRUE.
+                  force_env%mixed_env%ewald_types(iforce_eval) = do_ewald_fssh_ewald
+
+               CASE (do_ewald_ewald)
+                  ES_fist_count = ES_fist_count + 1
+                  force_env%mixed_env%do_electro_fist_env(iforce_eval) = .TRUE.
+                  force_env%mixed_env%ewald_types(iforce_eval) = do_ewald_fssh_ewald
+                  ! Turn off the electrostatics within FIST
+                  CALL ewald_env_set(ewald_env, ewald_type=do_ewald_none, &
+                                     do_fssh=.TRUE.)
+
+               CASE (do_ewald_fssh_dsf)
+                  force_env%mixed_env%do_electro_fist_env(iforce_eval) = .TRUE.
+                  force_env%mixed_env%ewald_types(iforce_eval) = do_ewald_fssh_dsf
+
+               CASE (do_ewald_dsf)
+                  ES_fist_count = ES_fist_count + 1
+                  force_env%mixed_env%do_electro_fist_env(iforce_eval) = .TRUE.
+                  force_env%mixed_env%ewald_types(iforce_eval) = do_ewald_fssh_dsf
+                  ! Turn off the electrostatics within FIST
+                  CALL ewald_env_set(ewald_env, ewald_type=do_ewald_none, &
+                                     do_fssh=.TRUE.)
+               CASE (do_ewald_pme)
+                  ES_fist_count = ES_fist_count + 1
+                  CPABORT("PME electrostatics not yet compatible with surface hopping")
+
+               CASE (do_ewald_spme)
+                  ES_fist_count = ES_fist_count + 1
+                  CPABORT("SPME electrostatics not yet compatible with surface hopping")
+
+               CASE DEFAULT
+                  CPABORT("No method given for calculating electrostatics")
+
+               END SELECT
+
+            END IF
+         END DO
+
+         IF (ES_fist_count > 1) THEN
+            CPABORT("Can't handle multiple fist sections with charges.")
+         END IF
+      END IF
+
+      !End FSSH electrostatics section
+      !------------------------------------------------------------------------
+
       mixed_section => section_vals_get_subs_vals(force_env_section, "MIXED")
       mapping_section => section_vals_get_subs_vals(mixed_section, "MAPPING")
       ! Global Info
@@ -1182,6 +1410,24 @@ CONTAINS
       ! Local Info to sync
       ALLOCATE (global_forces(nforce_eval))
       ALLOCATE (energies(nforce_eval))
+
+      !FI - CHANGE
+      IF (do_ener_decomp) THEN
+         ALLOCATE (energies_1_mol_list(nforce_eval, SIZE(thermo%pot_list)))
+         energy_decomp_section => section_vals_get_subs_vals(force_env_section, &
+                                                             "ENERGY_DECOMP")
+         CALL section_vals_val_get(energy_decomp_section, "INDEX_MOL_DECOMP", &
+                                   i_vals=my_mol_index)
+         CALL section_vals_val_get(energy_decomp_section, "NUM_ACTIVE_ATOMS", &
+                                   i_val=act_atoms)
+         ALLOCATE (intra_forces_global(nforce_eval, 3, act_atoms))
+         energies_1_mol_list = 0.0_dp
+         intra_forces_global = 0.0_dp
+      END IF
+      !FI - END CHANGE
+      !FI - END SURFACE HOP MODIFICATIONS
+      !**********************************************
+
       ALLOCATE (glob_natoms(nforce_eval))
       ALLOCATE (virials(nforce_eval))
       ALLOCATE (results(nforce_eval))
@@ -1240,6 +1486,16 @@ CONTAINS
                CALL cp_subsys_get(subsystems(iforce_eval)%subsys, &
                                   virial=loc_virial, results=loc_results)
                energies(iforce_eval) = energy
+               !FI - taking FIST energies & forces for each force_eval from FIST here
+               IF (do_ener_decomp) THEN
+                  CALL force_env_get(force_env%sub_force_env(iforce_eval)%force_env, fist_env=fist_env)
+                  CALL fist_env_get(fist_env, thermo=thermo, intra_forces=intra_forces)
+                  IF (ALLOCATED(intra_forces)) THEN
+                     intra_forces_global(iforce_eval, :, :) = intra_forces(:, :)
+                  END IF
+                  energies_1_mol_list(iforce_eval, :) = thermo%pot_list
+               END IF
+               !FI - END
                glob_natoms(iforce_eval) = natom
                virials(iforce_eval)%virial = loc_virial
                CALL cp_result_copy(loc_results, results(iforce_eval)%results)
@@ -1418,6 +1674,211 @@ CONTAINS
                                lambda, istate(1), nforce_eval, map_index, mapping_section, .TRUE.)
          CALL mixed_map_forces(particles_mix, virial_mix, results_mix, global_forces, virials, results, &
                                (1.0_dp - lambda), istate(2), nforce_eval, map_index, mapping_section, .FALSE.)
+      !FI - adding in adiabatic force option for n-SH
+      !> CHANGE_AC (15-12-11) [Extended SG 2019-2020]
+      !> To create a new way to combine the force
+      !> To get the adiabatic force
+      CASE (mix_adiab)
+         !FI - CHANGE - nullify pointers allocated by the site energy routines
+         NULLIFY (my_energies, ext_pres)
+         !FI - END CHANGE
+         adiab_section => section_vals_get_subs_vals(mixed_section, "ADIABATIC")
+         CALL section_vals_val_get(adiab_section, "METHOD_PROPAGATION", c_val=adiab_keyword)
+         optimization_section => section_vals_get_subs_vals(adiab_section, "OPTIMIZATION")
+
+         mixed_env => force_env%mixed_env
+         DO iforce_eval = 2, nforce_eval
+            IF (glob_natoms(iforce_eval) .NE. glob_natoms(1)) THEN
+               CPABORT("Illegal use of CLASSICAL_PATH methods")
+            END IF
+         END DO
+
+         !if thermo%pot is associated then the my_mol_index is taken from the
+         !decomp file, otherwise it must be specified as input
+         IF (.NOT. do_ener_decomp) THEN
+            CALL section_vals_val_get(adiab_section, "INDEX_ACTIVE_MOLS", &
+                                      i_vals=my_mol_index)
+         ELSE IF (do_ener_decomp) THEN
+            my_mol_index = my_mol_index
+         ELSE
+            CPABORT("The program must know the index of ative mol")
+         END IF
+
+         !>create the list of active molecules if not present in DECOMP
+         !and the array of active atoms: ext_pres (logical array with T for active atoms),
+         ! which is use for kinetic energy calculation of the active subsystem.
+         !>ext_pres will be overwritten in AOM case becuase active molecules
+         !may still have inactive atoms (this feature is used for further speed-up)
+         !FI - CHANGE - call re-enabled
+         CALL create_ext_press_list(molecule_kind_set, local_molecules, molecule_set, natom, &
+                                    my_mol_index, ext_pres, &
+                                    active_system_info, full_system_info=full_system_info)
+         !FI - END CHANGE
+
+         IF (do_ener_decomp) THEN
+            !Enter this part only if the active atoms DECOMP has been constructed,
+            !otherwise you MUST provide N FORCE_EVALS one for each site energy
+
+            site_energy_section => section_vals_get_subs_vals(adiab_section, "METHOD_SITE_ENERGIES")
+            !this keyword determines if the number of states is larger then
+            !the number of molecules in decomp (e.g. in case of CT states)
+            CALL section_vals_val_get(site_energy_section, "MULTI_STATES", l_val=multistate)
+
+            !checking if the CR block has been called or not
+            recomb_block => section_vals_get_subs_vals(site_energy_section, "GS_CT_BLOCK")
+            CALL section_vals_val_get(recomb_block, "CT-GS-RECOMBINATION", &
+                                      l_val=cr_block_keyword)
+            IF (multistate) THEN
+               fe_block_keyword = .FALSE.
+
+               CALL section_vals_val_get(site_energy_section, "BLOCK_TYPE", c_val=block_type_keyword)
+
+               IF ((block_type_keyword .NE. "CT-FE") .AND. cr_block_keyword) THEN
+                  CPABORT("CHARGE RECOMBINATION ONLY IMPLEMENTED FOR 2-PHASE X-SH")
+               END IF
+
+               SELECT CASE (block_type_keyword)
+               CASE ("CT")
+                  fe_block_keyword = .FALSE.
+
+                  !FI - CHANGE - call re-enabled
+                  CALL multi_block_energies_forces(adiab_section, energies_1_mol_list, energies, &
+                                                   intra_forces_global, global_forces, my_energies, &
+                                                   active_system_info, mixed_env, my_itimes, my_mol_index, &
+                                                   fe_block_keyword, cr_block_keyword)
+                  !FI - END CHANGE
+
+               CASE ("FE") ! this could be used also for just hole or electron like done so far
+                  !FI - CHANGE - call re-enabled
+                  CALL add_energies_forces_mem_saver_V2(energies_1_mol_list, energies, &
+                                                        intra_forces_global, &
+                                                        global_forces, my_energies, &
+                                                        active_system_info, &
+                                                        mixed_env, my_itimes)
+                  !FI - END CHANGE
+               CASE ("CT-FE")
+                  fe_block_keyword = .TRUE.
+                  IF (nforce_eval .NE. 3) THEN
+                     CPABORT("TRY FORCE_EVAL_ORDER 1..4 FOR CT-FE BLOCK_TYPE")
+                  END IF
+
+                  !FI - CHANGE - call re-enabled
+                  CALL multi_block_energies_forces(adiab_section, energies_1_mol_list, energies, &
+                                                   intra_forces_global, global_forces, my_energies, &
+                                                   active_system_info, mixed_env, my_itimes, my_mol_index, &
+                                                   fe_block_keyword, cr_block_keyword)
+                  !FI - END CHANGE
+
+               CASE ("FECT-1-PHASE")
+                  fe_block_keyword = .TRUE.
+                  IF (nforce_eval .NE. 4) THEN
+                     CPABORT("MUST HAVE 4 FORCE EVAL SECTIONS FOR SINGLE PHASE FECT")
+                  END IF
+                  ! cr_block_keyword  = .False. !CR not yet implemented for SP X-SH
+
+                  !FI - CHANGE - call re-enabled
+                  CALL single_phase_energies_forces(adiab_section, energies_1_mol_list, energies, &
+                                                    intra_forces_global, global_forces, my_energies, &
+                                                    active_system_info, mixed_env, my_itimes, my_mol_index, &
+                                                    fe_block_keyword, cr_block_keyword)
+                  !FI - END CHANGE
+
+               CASE ("CT-FE-CR")
+                  fe_block_keyword = .TRUE.
+                  cr_block_keyword = .TRUE.
+                  !FI - CHANGE - call re-enabled
+                  CALL multi_block_energies_forces(adiab_section, energies_1_mol_list, energies, &
+                                                   intra_forces_global, global_forces, my_energies, &
+                                                   active_system_info, mixed_env, my_itimes, my_mol_index, &
+                                                   fe_block_keyword, cr_block_keyword)
+                  !FI - END CHANGE
+               CASE ("CT-CR")
+                  fe_block_keyword = .FALSE.
+                  cr_block_keyword = .TRUE.
+                  !FI - CHANGE - call re-enabled
+                  CALL multi_block_energies_forces(adiab_section, energies_1_mol_list, energies, &
+                                                   intra_forces_global, global_forces, my_energies, &
+                                                   active_system_info, mixed_env, my_itimes, my_mol_index, &
+                                                   fe_block_keyword, cr_block_keyword)
+                  !FI - END CHANGE
+               CASE DEFAULT
+                  CPABORT("Site energy construction not specified")
+               END SELECT
+
+            ELSE
+               !> This does add-sub scheme for Hamiltoninans where num of
+               !states = num of molecules (e.g. AOM and TRESP)
+
+               !FI - CHANGE - call re-enabled
+               CALL add_energies_forces_mem_saver_V2(energies_1_mol_list, energies, intra_forces_global, &
+                                                     global_forces, my_energies, &
+                                                     active_system_info, &
+                                                     mixed_env, my_itimes)
+               !FI - END CHANGE
+
+            END IF
+
+            ! Add electrostatics for surface hopping
+            IF (force_env%do_fssh .AND. ALLOCATED(force_env%mixed_env%ewald_types)) THEN
+               CPASSERT(ALLOCATED(force_env%mixed_env%ewald_types))
+               CPASSERT(SIZE(force_env%mixed_env%do_electro_fist_env) == nforce_eval)
+               CPASSERT(SIZE(force_env%mixed_env%ewald_types) == nforce_eval)
+               DO iforce_eval = 1, nforce_eval
+                  IF (force_env%mixed_env%do_electro_fist_env(iforce_eval)) THEN
+                     CALL force_env_get(force_env%sub_force_env(iforce_eval)%force_env, &
+                                        fist_env=fist_env)
+                     !FI - CHANGE - call re-enabled
+                     CALL add_coulomb_interactions(force_env%mixed_env, fist_env, my_energies, &
+                                                   iforce_eval, my_mol_index)
+                     !FI - END CHANGE
+                  END IF
+               END DO
+            END IF
+
+            CALL adiab_fssh_routines(particles_mix, virial_mix, &
+                                     my_energies, virials, nforce_eval, &
+                                     map_index, mapping_section, adiab_section, mixed_env, my_itimes, &
+                                     adiab_keyword, mixed_energy%pot, atomic_kinds, &
+                                     local_particles, my_mol_index, ext_pres, active_system_info, full_system_info)
+         ELSE
+            ! Add electrostatics for surface hopping
+            IF (force_env%do_fssh .AND. ALLOCATED(force_env%mixed_env%ewald_types)) THEN
+               CPASSERT(ALLOCATED(force_env%mixed_env%ewald_types))
+               CPASSERT(SIZE(force_env%mixed_env%do_electro_fist_env) == nforce_eval)
+               CPASSERT(SIZE(force_env%mixed_env%ewald_types) == nforce_eval)
+               DO iforce_eval = 1, nforce_eval
+                  IF (force_env%mixed_env%do_electro_fist_env(iforce_eval)) THEN
+                     CALL force_env_get(force_env%sub_force_env(iforce_eval)%force_env, &
+                                        fist_env=fist_env)
+                     CALL add_coulomb_interactions(force_env%mixed_env, fist_env, my_energies, &
+                                                   iforce_eval, my_mol_index)
+                     !FI - END CHANGE
+                  END IF
+               END DO
+            END IF
+
+            !COMMENT_SG: these two additional ways of combining force_evals
+            !should be DEPRECATED and removed but they are kept for testing
+            !purposes.
+            CALL section_vals_val_get(optimization_section, "DO_SPEEDUP_LJ", l_val=do_speedup_lj)
+            CALL section_vals_val_get(optimization_section, "DO_SPEEDUP_INTRA", l_val=do_speedup_intra)
+
+            CALL add_energies_forces(energies, global_forces, my_energies, do_speedup_lj, &
+                                     do_speedup_intra, mixed_env, my_itimes)
+            !FI - END CHANGE
+            !
+            CALL adiab_fssh_routines(particles_mix, virial_mix, &
+                                     my_energies, virials, nforce_eval, &
+                                     map_index, mapping_section, adiab_section, mixed_env, my_itimes, &
+                                     adiab_keyword, mixed_energy%pot, atomic_kinds, &
+                                     local_particles, my_mol_index, ext_pres, active_system_info, full_system_info)
+         END IF
+
+         IF (ASSOCIATED(my_energies)) DEALLOCATE (my_energies)
+         IF (ASSOCIATED(ext_pres)) DEALLOCATE (ext_pres)
+         IF (ALLOCATED(active_system_info)) DEALLOCATE (active_system_info)
+         IF (ALLOCATED(full_system_info)) DEALLOCATE (full_system_info)
+         !FI - END CHANGE
       CASE DEFAULT
          CPABORT("Unknown mixing type for mixed_energy_forces")
       END SELECT
@@ -1434,6 +1895,10 @@ CONTAINS
       DEALLOCATE (glob_natoms)
       DEALLOCATE (virials)
       DEALLOCATE (results)
+      !FI - CHANGE
+      IF (ALLOCATED(energies_1_mol_list)) DEALLOCATE (energies_1_mol_list)
+      IF (ALLOCATED(intra_forces_global)) DEALLOCATE (intra_forces_global)
+      !FI - END CHANGE
       ! Print Section
       unit_nr = cp_print_key_unit_nr(logger, mixed_section, "PRINT%DIPOLE", &
                                      extension=".data", middle_name="MIXED_DIPOLE", log_filename=.FALSE.)
