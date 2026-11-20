@@ -908,6 +908,9 @@ list(
   semi_empirical_store_int_types.F
   semi_empirical_types.F
   semi_empirical_utils.F
+  #FI - CHANGE
+  sh_types.F
+  #FI - END CHANGE
   simpar_types.F
   sirius_interface.F
   smeagol_control_types.F
