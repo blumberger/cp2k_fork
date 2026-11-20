@@ -13,6 +13,10 @@
 MODULE fist_energy_types
 
    USE kinds,                           ONLY: dp
+   !FI CHANGE
+   USE input_section_types,             ONLY: section_vals_val_get,&
+                                             section_vals_type
+   !FI - END CHANGE
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -25,6 +29,7 @@ MODULE fist_energy_types
       REAL(kind=dp) :: kin = 0.0_dp, pot = 0.0_dp, e_gspace = 0.0_dp, e_self = 0.0_dp, &
                        e_neut = 0.0_dp, e_bonded = 0.0_dp, e_induction = 0.0_dp
       REAL(kind=dp) :: kin_shell = 0.0_dp, harm_shell = 0.0_dp
+      REAL(KIND=dp), ALLOCATABLE :: pot_list(:) !FI - CHANGE
    END TYPE fist_energy_type
 
 ! *** Public data types ***
@@ -45,13 +50,25 @@ CONTAINS
 !> \author  MK
 !> \version 1.0
 ! **************************************************************************************************
-   SUBROUTINE allocate_fist_energy(fist_energy)
+   SUBROUTINE allocate_fist_energy(fist_energy, energy_decomp_section)
       TYPE(fist_energy_type), POINTER                    :: fist_energy
+      !FI - CHANGE
+      TYPE(section_vals_type), POINTER,OPTIONAL :: energy_decomp_section
+      INTEGER, DIMENSION(:), POINTER           :: my_mol_index
 
       IF (.NOT. ASSOCIATED(fist_energy)) THEN
          ALLOCATE (fist_energy)
       END IF
 
+      !FI - CHANGE
+      IF (PRESENT(energy_decomp_section)) THEN
+         CALL section_vals_val_get(energy_decomp_section, "INDEX_MOL_DECOMP",&
+                                         i_vals=my_mol_index)
+         !removed STAT=istat wrt to previous n-SH code
+         ALLOCATE(fist_energy%pot_list(SIZE(my_mol_index)))
+
+      END IF
+      !FI - END CHANGE
       CALL init_fist_energy(fist_energy)
 
    END SUBROUTINE allocate_fist_energy
@@ -67,6 +84,11 @@ CONTAINS
       TYPE(fist_energy_type), POINTER                    :: fist_energy
 
       IF (ASSOCIATED(fist_energy)) THEN
+         !FI - CHANGE
+         IF (ALLOCATED(fist_energy%pot_list)) THEN
+            DEALLOCATE (fist_energy%pot_list)
+         END IF
+         !FI - END CHANGE
          DEALLOCATE (fist_energy)
       ELSE
          CALL cp_abort(__LOCATION__, &
@@ -96,6 +118,11 @@ CONTAINS
          fist_energy%e_induction = 0.0_dp
          fist_energy%kin_shell = 0.0_dp
          fist_energy%harm_shell = 0.0_dp
+         !FI - CHANGE
+         IF (ALLOCATED(fist_energy%pot_list)) THEN
+            fist_energy%pot_list = 0.0_dp
+         END IF
+         !FI - END CHANGE
       ELSE
          CALL cp_abort(__LOCATION__, &
                        "The fist_energy pointer is not associated "// &

@@ -39,7 +39,10 @@ MODULE fist_environment_types
                                               fist_nonbond_env_type
    USE input_section_types,             ONLY: section_vals_release,&
                                               section_vals_retain,&
-                                              section_vals_type
+                                              section_vals_type,&
+                                              !FI - CHANGE
+                                              section_vals_val_get
+                                              !FI - END CHANGE
    USE message_passing,                 ONLY: mp_para_env_release,&
                                               mp_para_env_type
    USE molecule_kind_list_types,        ONLY: molecule_kind_list_create,&
@@ -58,6 +61,9 @@ MODULE fist_environment_types
    USE qmmm_types_low,                  ONLY: qmmm_env_mm_create,&
                                               qmmm_env_mm_release,&
                                               qmmm_env_mm_type
+   !FI - CHANGE
+   USE kinds,                           ONLY: dp
+   !FI - END CHANGE
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -72,6 +78,9 @@ MODULE fist_environment_types
       PRIVATE
       LOGICAL                                      :: qmmm = .FALSE.
       LOGICAL                                      :: shell_model = .FALSE., shell_model_ad = .FALSE.
+      !FI - CHANGE
+      REAL(KIND=dp), ALLOCATABLE                   :: intra_forces(:,:)
+      !FI - END CHANGE
       TYPE(qmmm_env_mm_type), POINTER              :: qmmm_env => NULL()
       TYPE(cell_type), POINTER                     :: cell_ref => NULL()
       TYPE(ewald_environment_type), POINTER        :: ewald_env => NULL()
@@ -136,7 +145,8 @@ CONTAINS
                            local_particles, local_molecules, molecule_kind_set, molecule_set, cell, &
                            cell_ref, ewald_env, fist_nonbond_env, thermo, para_env, subsys, qmmm, &
                            qmmm_env, input, shell_model, shell_model_ad, shell_particle_set, &
-                           core_particle_set, multipoles, results, exclusions, efield)
+                           core_particle_set, multipoles, results, exclusions, efield,&
+                           intra_forces) !FI - CHANGE
 
       TYPE(fist_environment_type), INTENT(IN)            :: fist_env
       TYPE(atomic_kind_type), OPTIONAL, POINTER          :: atomic_kind_set(:)
@@ -162,6 +172,9 @@ CONTAINS
       TYPE(exclusion_type), DIMENSION(:), OPTIONAL, &
          POINTER                                         :: exclusions
       TYPE(fist_efield_type), OPTIONAL, POINTER          :: efield
+      !FI - CHANGE
+      REAL(KIND=dp), ALLOCATABLE, OPTIONAL     :: intra_forces(:,:)
+      !FI - END CHANGE
 
       TYPE(atomic_kind_list_type), POINTER               :: atomic_kinds
       TYPE(molecule_kind_list_type), POINTER             :: molecule_kinds
@@ -207,6 +220,14 @@ CONTAINS
       IF (PRESENT(shell_particle_set)) shell_particle_set => shell_particles%els
       IF (PRESENT(core_particle_set)) core_particle_set => core_particles%els
       IF (PRESENT(multipoles)) multipoles => fist_multipoles
+      !FI - CHANGE
+      IF (PRESENT (intra_forces)) THEN
+         !intra_forces = fist_env%intra_forces
+         IF (ALLOCATED(intra_forces)) DEALLOCATE (intra_forces)
+         IF (ALLOCATED(fist_env%intra_forces)) &
+         ALLOCATE (intra_forces, SOURCE=fist_env%intra_forces)
+      END IF
+      !FI - END CHANGE
    END SUBROUTINE fist_env_get
 
 ! **************************************************************************************************
@@ -273,7 +294,8 @@ CONTAINS
                            local_particles, local_molecules, molecule_kind_set, &
                            molecule_set, cell_ref, ewald_env, &
                            fist_nonbond_env, thermo, subsys, qmmm, qmmm_env, &
-                           input, shell_model, shell_model_ad, exclusions, efield)
+                           input, shell_model, shell_model_ad, exclusions, efield,&
+                           intra_forces) !FI - CHANGE
 
       TYPE(fist_environment_type), INTENT(INOUT)         :: fist_env
       TYPE(atomic_kind_type), OPTIONAL, POINTER          :: atomic_kind_set(:)
@@ -299,6 +321,7 @@ CONTAINS
       TYPE(molecule_kind_list_type), POINTER             :: molecule_kinds
       TYPE(molecule_list_type), POINTER                  :: molecules
       TYPE(particle_list_type), POINTER                  :: particles
+      REAL(KIND=dp), ALLOCATABLE, OPTIONAL     :: intra_forces(:,:) !FI - CHANGE
 
       IF (PRESENT(qmmm)) fist_env%qmmm = qmmm
       IF (PRESENT(qmmm_env)) THEN
@@ -398,6 +421,13 @@ CONTAINS
          fist_env%shell_model_ad = shell_model_ad
       END IF
       IF (PRESENT(efield)) fist_env%efield => efield
+      !FI - CHANGE
+      IF (PRESENT(intra_forces)) THEN
+         !fist_env%intra_forces = intra_forces
+         IF (ALLOCATED(fist_env%intra_forces)) DEALLOCATE (fist_env%intra_forces)
+         ALLOCATE (fist_env%intra_forces, SOURCE=intra_forces)
+      END IF
+      !FI - END CHANGE
 
    END SUBROUTINE fist_env_set
 
@@ -409,9 +439,19 @@ CONTAINS
 !>      12.2002 created [fawzi]
 !> \author Fawzi Mohamed
 ! **************************************************************************************************
-   SUBROUTINE fist_env_create(fist_env, para_env)
+   SUBROUTINE fist_env_create(fist_env, para_env, energy_decomp_section)
       TYPE(fist_environment_type), INTENT(OUT)           :: fist_env
       TYPE(mp_para_env_type), INTENT(IN), POINTER        :: para_env
+      !FI - CHANGE
+      TYPE(section_vals_type), POINTER,OPTIONAL :: energy_decomp_section
+      INTEGER                                   :: num_atoms
+      
+      IF (PRESENT(energy_decomp_section)) THEN
+        CALL section_vals_val_get(energy_decomp_section, "NUM_ACTIVE_ATOMS", &
+                                  i_val=num_atoms)
+        ALLOCATE(fist_env%intra_forces(3,num_atoms))
+      END IF
+      !FI - END CHANGE
 
       CALL init_fist_env(fist_env, para_env=para_env)
    END SUBROUTINE fist_env_create
@@ -449,6 +489,11 @@ CONTAINS
       CALL cp_subsys_release(fist_env%subsys)
       CALL section_vals_release(fist_env%input)
       CALL exclusion_release(fist_env%exclusions)
+      !FI - CHANGE
+      IF (ALLOCATED(fist_env%intra_forces)) THEN
+         DEALLOCATE(fist_env%intra_forces)
+      END IF
+      !FI - END CHANGE
 
       IF (ASSOCIATED(fist_env%efield)) THEN
          DEALLOCATE (fist_env%efield)
