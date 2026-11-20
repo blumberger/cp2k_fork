@@ -48,7 +48,8 @@ MODULE fist_environment
    USE force_fields,                    ONLY: force_field_control
    USE header,                          ONLY: fist_header
    USE input_section_types,             ONLY: section_vals_get_subs_vals,&
-                                              section_vals_type
+                                              section_vals_type, &
+                                              section_vals_val_get !FI - CHANGE
    USE message_passing,                 ONLY: mp_para_env_type
    USE molecule_kind_types,             ONLY: molecule_kind_type,&
                                               write_molecule_kind_set
@@ -223,7 +224,9 @@ CONTAINS
       TYPE(molecule_type), DIMENSION(:), POINTER         :: molecule_set
       TYPE(multipole_type), POINTER                      :: multipoles
       TYPE(particle_type), DIMENSION(:), POINTER         :: particle_set
-      TYPE(section_vals_type), POINTER                   :: grid_print_section
+      TYPE(section_vals_type), POINTER                   :: grid_print_section, &
+                                                            energy_decomp_section !FI - CHANGE
+      LOGICAL                                            :: do_ener_decomp !FI - CHANGE
 
       CALL timeset(routineN, handle)
       NULLIFY (thermo, ewald_pw, local_molecules, local_particles, &
@@ -243,8 +246,21 @@ CONTAINS
          NULLIFY (prev_local_molecules)
       END IF
 
-      ! Create the fist_energy_type
-      CALL allocate_fist_energy(thermo)
+    !FI - CHANGE
+    NULLIFY(energy_decomp_section)
+    IF (.NOT.ASSOCIATED(energy_decomp_section)) THEN
+       energy_decomp_section => section_vals_get_subs_vals(force_env_section,"ENERGY_DECOMP", can_return_null=.TRUE.)
+    END IF
+
+    CALL section_vals_val_get(force_env_section, "DO_DECOMP", &
+                                         l_val=do_ener_decomp)
+    !Create the fist_energy_type
+    IF (do_ener_decomp) THEN
+       CALL allocate_fist_energy( thermo, energy_decomp_section )
+    ELSE
+       CALL allocate_fist_energy( thermo )
+    END IF
+    !FI - END CHANGE
 
       ! Print the molecule kind set
       CALL write_molecule_kind_set(molecule_kind_set, subsys_section)
