@@ -42,6 +42,13 @@ MODULE fist_neighbor_list_types
       REAL(KIND=dp), POINTER, DIMENSION(:)    :: vdw_scale => NULL()
       LOGICAL, POINTER, DIMENSION(:)          :: is_onfo => NULL()
       INTEGER                                 :: nscale = -1
+      !FI - CHANGE - added fields used by sh_site_energies_methods
+      ! Fields used by sh_site_energies_methods (surface hopping site energies)
+      LOGICAL                                 :: do_list = .TRUE.
+      LOGICAL, ALLOCATABLE, DIMENSION(:)      :: skip_grp
+      INTEGER                                 :: max_at = 0, min_at = 0
+      INTEGER, ALLOCATABLE, DIMENSION(:)      :: max_ats, min_ats
+      !FI - END CHANGE
    END TYPE neighbor_kind_pairs_type
 
 ! **************************************************************************************************
@@ -74,6 +81,14 @@ CONTAINS
          ! deallocate neighbor_kind_pairs
          IF (ASSOCIATED(fist_neighbor%neighbor_kind_pairs)) THEN
             DO i = 1, SIZE(fist_neighbor%neighbor_kind_pairs)
+               !FI - CHANGE - deallocate fields added for sh_site_energies_methods
+               IF (ALLOCATED(fist_neighbor%neighbor_kind_pairs(i)%skip_grp)) &
+                  DEALLOCATE (fist_neighbor%neighbor_kind_pairs(i)%skip_grp)
+               IF (ALLOCATED(fist_neighbor%neighbor_kind_pairs(i)%max_ats)) &
+                  DEALLOCATE (fist_neighbor%neighbor_kind_pairs(i)%max_ats)
+               IF (ALLOCATED(fist_neighbor%neighbor_kind_pairs(i)%min_ats)) &
+                  DEALLOCATE (fist_neighbor%neighbor_kind_pairs(i)%min_ats)
+               !FI - END CHANGE
                IF (ASSOCIATED(fist_neighbor%neighbor_kind_pairs(i)%list)) THEN
                   DEALLOCATE (fist_neighbor%neighbor_kind_pairs(i)%list)
                END IF
