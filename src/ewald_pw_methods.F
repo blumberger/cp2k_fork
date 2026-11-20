@@ -29,8 +29,11 @@ MODULE ewald_pw_methods
    USE pw_grids,                        ONLY: pw_grid_change
    USE pw_poisson_methods,              ONLY: pw_poisson_set
    USE pw_poisson_read_input,           ONLY: pw_poisson_read_parameters
-   USE pw_poisson_types,                ONLY: do_ewald_ewald,&
+   !FI - CHANGE - import DSF ewald type
+   USE pw_poisson_types,                ONLY: do_ewald_dsf,&
+                                              do_ewald_ewald,&
                                               do_ewald_none,&
+   !FI - END CHANGE
                                               do_ewald_pme,&
                                               do_ewald_spme,&
                                               pw_poisson_parameter_type,&
@@ -124,7 +127,9 @@ CONTAINS
          CALL pw_grid_change(cell_hmat, pw_big_pool%pw_grid)
          CALL ewald_pw_set(ewald_pw, pw_big_pool=pw_big_pool, &
                            poisson_env=poisson_env)
-      CASE (do_ewald_none)
+      !FI - CHANGE - DSF needs no reciprocal space grids
+      CASE (do_ewald_none, do_ewald_dsf)
+      !FI - END CHANGE
       CASE default
          CPABORT("Unknown ewald_type for ewald_pw_grid_update")
       END SELECT
