@@ -493,6 +493,7 @@ list(
   nnp_gpu.F
   nnp_model.F
   #FI - CHANGE
+  non_adiabatic_methods.F
   non_adiabatic_utils.F
   #FI - END CHANGE
   nnp_neighbor_interface.F
