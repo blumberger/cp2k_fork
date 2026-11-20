@@ -439,6 +439,9 @@ list(
   nnp_environment_types.F
   nnp_force.F
   nnp_model.F
+  #FI - CHANGE
+  non_adiabatic_utils.F
+  #FI - END CHANGE
   local_gemm_api.F
   offload/offload_api.F
   optbas_fenv_manipulation.F
