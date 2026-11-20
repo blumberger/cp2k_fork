@@ -37,7 +37,11 @@ MODULE ewald_environment_types
                                               section_vals_release,&
                                               section_vals_retain,&
                                               section_vals_type,&
-                                              section_vals_val_get
+                                              section_vals_val_get,&
+                                              !FI - CHANGE
+                                              section_vals_list_get,&
+                                              section_vals_list_check
+                                              !FI - END CHANGE 
    USE kinds,                           ONLY: dp
    USE mathconstants,                   ONLY: twopi
    USE mathlib,                         ONLY: det_3x3
@@ -45,10 +49,19 @@ MODULE ewald_environment_types
                                               mp_para_env_release,&
                                               mp_para_env_type
    USE pw_grid_info,                    ONLY: pw_grid_n_for_fft
-   USE pw_poisson_types,                ONLY: do_ewald_ewald,&
+   !FI - CHANGE - import DSF ewald type
+   USE pw_poisson_types,                ONLY: do_ewald_dsf,&
+                                              do_ewald_ewald,&
                                               do_ewald_none,&
                                               do_ewald_pme,&
                                               do_ewald_spme
+   !FI - END CHANGE
+   !FI - CHANGE
+   USE input_val_types,                 ONLY: val_get,&
+                                             val_type
+   USE cp_linked_list_input,              ONLY: cp_sll_val_type,&
+                                             cp_sll_val_next
+   !FI - END CHANGE
 #include "./base/base_uses.f90"
 
    IMPLICIT NONE
@@ -63,7 +76,13 @@ MODULE ewald_environment_types
 ! **************************************************************************************************
    TYPE ewald_environment_type
       PRIVATE
-      LOGICAL   :: do_multipoles = .FALSE. ! Flag for using the multipole code
+      LOGICAL   :: do_multipoles = .FALSE. !Flag for using the multipole code
+      !FI - CHANGE
+      LOGICAL   :: do_fssh                  !Flag for using fssh code
+      REAL(KIND=dp), DIMENSION(:,:), POINTER   :: interaction_cutoffs_dsf => NULL()
+      REAL(KIND=dp), DIMENSION(:), POINTER     :: charge_state_q => NULL()
+      LOGICAL   :: print_charges            ! Print charges from charged states
+      !FI - END CHANGE
       INTEGER   :: do_ipol = -1 ! Solver for induced dipoles
       INTEGER   :: max_multipole = -1 ! max expansion in the multipoles
       INTEGER   :: max_ipol_iter = -1 ! max number of interaction for induced dipoles
@@ -128,7 +147,8 @@ CONTAINS
    SUBROUTINE ewald_env_get(ewald_env, ewald_type, alpha, eps_pol, epsilon, &
                             gmax, ns_max, o_spline, group, para_env, poisson_section, precs, &
                             rcut, do_multipoles, max_multipole, do_ipol, max_ipol_iter, &
-                            interaction_cutoffs, cell_hmat)
+                            interaction_cutoffs, cell_hmat, interaction_cutoffs_dsf,    &
+                            do_fssh, charge_state_q, print_charges)
       TYPE(ewald_environment_type), INTENT(IN)           :: ewald_env
       INTEGER, OPTIONAL                                  :: ewald_type
       REAL(KIND=dp), OPTIONAL                            :: alpha, eps_pol, epsilon
@@ -142,6 +162,13 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:, :, :), OPTIONAL, &
          POINTER                                         :: interaction_cutoffs
       REAL(KIND=dp), DIMENSION(3, 3), OPTIONAL           :: cell_hmat
+      !FI - CHANGE
+      REAL(KIND=dp), OPTIONAL, POINTER         :: interaction_cutoffs_dsf(:,:)
+      LOGICAL, OPTIONAL                        :: do_fssh
+      REAL(KIND=dp), DIMENSION(:),       &
+      OPTIONAL, POINTER                        :: charge_state_q
+      LOGICAL, OPTIONAL, INTENT(OUT)           :: print_charges
+      !FI - END CHANGE
 
       IF (PRESENT(ewald_type)) ewald_type = ewald_env%ewald_type
       IF (PRESENT(do_multipoles)) do_multipoles = ewald_env%do_multipoles
@@ -162,6 +189,13 @@ CONTAINS
       IF (PRESENT(interaction_cutoffs)) interaction_cutoffs => &
          ewald_env%interaction_cutoffs
       IF (PRESENT(cell_hmat)) cell_hmat = ewald_env%cell_hmat
+      !FI - CHANGE
+      IF (PRESENT(interaction_cutoffs_dsf)) interaction_cutoffs_dsf => &
+                           ewald_env%interaction_cutoffs_dsf
+      IF (PRESENT(do_fssh)) do_fssh = ewald_env%do_fssh
+      IF (PRESENT(charge_state_q))  charge_state_q => ewald_env%charge_state_q      
+      IF (PRESENT(print_charges)) print_charges = ewald_env%print_charges               
+      !FI - END CHANGE
    END SUBROUTINE ewald_env_get
 
 ! **************************************************************************************************
@@ -185,7 +219,8 @@ CONTAINS
 ! **************************************************************************************************
    SUBROUTINE ewald_env_set(ewald_env, ewald_type, alpha, epsilon, eps_pol, &
                             gmax, ns_max, precs, o_spline, para_env, poisson_section, &
-                            interaction_cutoffs, cell_hmat)
+                            interaction_cutoffs, cell_hmat, do_fssh, print_charges,    &
+                            interaction_cutoffs_dsf)
 
       TYPE(ewald_environment_type), INTENT(INOUT)        :: ewald_env
       INTEGER, OPTIONAL                                  :: ewald_type
@@ -198,6 +233,11 @@ CONTAINS
       REAL(KIND=dp), DIMENSION(:, :, :), OPTIONAL, &
          POINTER                                         :: interaction_cutoffs
       REAL(KIND=dp), DIMENSION(3, 3), OPTIONAL           :: cell_hmat
+      !FI - CHANGE
+      REAL(KIND=dp), OPTIONAL, POINTER         :: interaction_cutoffs_dsf(:,:)
+      LOGICAL , OPTIONAL                       :: do_fssh
+      LOGICAL, OPTIONAL, INTENT(IN)            :: print_charges
+      !FI - END CHANGE
 
       IF (PRESENT(ewald_type)) ewald_env%ewald_type = ewald_type
       IF (PRESENT(alpha)) ewald_env%alpha = alpha
@@ -216,6 +256,12 @@ CONTAINS
       IF (PRESENT(interaction_cutoffs)) ewald_env%interaction_cutoffs => &
          interaction_cutoffs
       IF (PRESENT(cell_hmat)) ewald_env%cell_hmat = cell_hmat
+      !FI - CHANGE
+      IF (PRESENT(do_fssh)) ewald_env%do_fssh = do_fssh
+      IF (PRESENT(print_charges)) ewald_env%print_charges = print_charges
+      IF (PRESENT(interaction_cutoffs_dsf)) ewald_env%interaction_cutoffs_dsf => &
+      interaction_cutoffs_dsf
+      !FI - END CHANGE
    END SUBROUTINE ewald_env_set
 
 ! **************************************************************************************************
@@ -234,6 +280,12 @@ CONTAINS
       CALL para_env%retain()
       ewald_env%para_env => para_env
       NULLIFY (ewald_env%interaction_cutoffs) ! allocated and initialized later
+      !FI - CHANGE
+      ewald_env%do_fssh = .FALSE.
+      ewald_env%print_charges = .FALSE.
+      NULLIFY(ewald_env%interaction_cutoffs_dsf)
+      NULLIFY(ewald_env%charge_state_q)
+      !FI - END CHANGE
    END SUBROUTINE ewald_env_create
 
 ! **************************************************************************************************
@@ -251,6 +303,15 @@ CONTAINS
       IF (ASSOCIATED(ewald_env%interaction_cutoffs)) THEN
          DEALLOCATE (ewald_env%interaction_cutoffs)
       END IF
+
+      !FI - CHANGE
+      IF (ASSOCIATED(ewald_env%interaction_cutoffs_dsf)) THEN
+            DEALLOCATE(ewald_env%interaction_cutoffs_dsf)
+      ENDIF
+      IF (ASSOCIATED(ewald_env%charge_state_q)) THEN
+            DEALLOCATE(ewald_env%charge_state_q)
+      END IF
+      !FI - END CHANGE
 
    END SUBROUTINE ewald_env_release
 
@@ -273,6 +334,14 @@ CONTAINS
       TYPE(keyword_type), POINTER                        :: keyword
       TYPE(section_type), POINTER                        :: section
       TYPE(section_vals_type), POINTER                   :: multipole_section
+      !FI - CHANGE
+      TYPE(section_vals_type), POINTER                   :: charge_state_section
+      TYPE(val_type), POINTER                            :: val
+      REAL(KIND=dp), POINTER                             :: charges(:)
+      TYPE(cp_sll_val_type), POINTER                     :: values
+      INTEGER                                            :: ncharges, iq
+      LOGICAL                                            :: cond
+      !FI - END CHANGE
 
       NULLIFY (enum, keyword, section, multipole_section)
       logger => cp_get_default_logger()
@@ -330,6 +399,47 @@ CONTAINS
          END SELECT
       END IF
 
+    !FI - CHANGE - DSF FOR CHARGED MOLECULES
+    !---------------------------------------------
+    NULLIFY(charge_state_section)
+    charge_state_section => section_vals_get_subs_vals(ewald_section, "CHARGE_STATE",   &
+                                                   can_return_null=.TRUE.)
+    cond = section_vals_list_check(charge_state_section, "_DEFAULT_KEYWORD_")
+    IF (ASSOCIATED(charge_state_section) .AND. cond) THEN
+       CALL section_vals_val_get(charge_state_section, "PRINT_CHARGES",                 &
+                                 l_val=ewald_env%print_charges)
+       CALL section_vals_list_get(charge_state_section, "_DEFAULT_KEYWORD_", list=values)
+       
+       ! First read how many charge states there are
+       cond = .TRUE.
+       ncharges = 0
+       NULLIFY(val, charges)
+       DO WHILE(cond)
+         cond = (ncharges < 1e3) .AND. cp_sll_val_next(values, val)
+         IF (.NOT. cond)  EXIT
+   
+         CALL val_get(val, r_vals=charges)
+         ncharges = ncharges + SIZE(charges)
+       END DO
+   
+       ! Allocate the correct sized array and fill it
+       ALLOCATE(ewald_env%charge_state_q(ncharges))
+       ewald_env%charge_state_q = 0.0_dp
+       cond = .TRUE.
+       iq = 1
+       CALL section_vals_list_get(charge_state_section, "_DEFAULT_KEYWORD_", list=values)
+       DO WHILE(cond)
+         cond = (ncharges < 1e3) .AND. cp_sll_val_next(values, val)
+         IF (.NOT. cond)  EXIT
+         
+         CALL val_get(val, r_vals=charges)
+         ewald_env%charge_state_q(iq:iq+SIZE(charges)-1) = charges
+         iq = iq + SIZE(charges)
+       END DO
+    END IF
+    !---------------------------------------------
+    !FI - END CHANGE
+
       iw = cp_print_key_unit_nr(logger, ewald_section, "PRINT%PROGRAM_RUN_INFO", &
                                 extension=".log")
       IF (iw > 0) THEN
@@ -371,6 +481,9 @@ CONTAINS
                   'G-space max. Miller index', ewald_env%gmax
                WRITE (iw, '( T2,"EWALD| ",A,T71,I10 )') &
                   'Spline interpolation order ', ewald_env%o_spline
+            !FI - CHANGE - nothing extra to print for DSF
+            CASE (do_ewald_dsf)
+            !FI - END CHANGE
             CASE DEFAULT
                CPABORT("Unknown Ewald type")
             END SELECT

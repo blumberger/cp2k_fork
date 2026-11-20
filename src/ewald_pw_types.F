@@ -35,8 +35,11 @@ MODULE ewald_pw_types
                                               pw_grid_release
    USE pw_poisson_methods,              ONLY: pw_poisson_set
    USE pw_poisson_read_input,           ONLY: pw_poisson_read_parameters
-   USE pw_poisson_types,                ONLY: do_ewald_ewald,&
+   !FI - CHANGE - import DSF ewald type
+   USE pw_poisson_types,                ONLY: do_ewald_dsf,&
+                                              do_ewald_ewald,&
                                               do_ewald_none,&
+   !FI - END CHANGE
                                               do_ewald_pme,&
                                               do_ewald_spme,&
                                               pw_poisson_parameter_type,&
@@ -286,7 +289,9 @@ CONTAINS
          CALL rs_grid_release_descriptor(rs_desc)
 
          CALL pw_grid_release(pw_big_grid)
-      CASE (do_ewald_none)
+      !FI - CHANGE - DSF needs no reciprocal space grids
+      CASE (do_ewald_none, do_ewald_dsf)
+      !FI - END CHANGE
          ! No EWALD sums..
       CASE default
          CPABORT("Unknown ewald_type for ewald_pw_init")
