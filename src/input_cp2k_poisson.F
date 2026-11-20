@@ -70,10 +70,13 @@ MODULE input_cp2k_poisson
                                               MIXED_PERIODIC_BC,&
                                               NEUMANN_BC,&
                                               PERIODIC_BC
+   !FI - CHANGE - import DSF ewald type
    USE pw_poisson_types,                ONLY: &
+        do_ewald_dsf, &
         do_ewald_ewald, do_ewald_none, do_ewald_pme, do_ewald_spme, pw_poisson_analytic, &
         pw_poisson_implicit, pw_poisson_mt, pw_poisson_multipole, pw_poisson_periodic, &
         pw_poisson_wavelet
+   !FI - END CHANGE
    USE pw_spline_utils,                 ONLY: no_precond,&
                                               precond_spl3_1,&
                                               precond_spl3_2,&
@@ -296,20 +299,25 @@ CONTAINS
          keyword, __LOCATION__, name="EWALD_TYPE", &
          description="The type of ewald you want to perform.", &
          citations=[Ewald1921, Essmann1995, Darden1993], &
-         usage="EWALD_TYPE (NONE|EWALD|PME|SPME)", &
+         !FI - CHANGE - added DSF (damped shifted force) option, ported from flavoured-cptk
+         usage="EWALD_TYPE (NONE|EWALD|PME|SPME|DSF)", &
          default_i_val=do_ewald_ewald, &
          enum_c_vals=["none     ", &
                       "ewald    ", &
                       "pme      ", &
-                      "spme     "], &
+                      "spme     ", &
+                      "dsf      "], &
          enum_i_vals=[do_ewald_none, &
                       do_ewald_ewald, &
                       do_ewald_pme, &
-                      do_ewald_spme], &
+                      do_ewald_spme, &
+                      do_ewald_dsf], &
          enum_desc=s2a("NONE standard real-space coulomb potential is computed together with the non-bonded contributions", &
                        "EWALD is the standard non-fft based ewald", &
                        "PME is the particle mesh using fft interpolation", &
-                       "SPME is the smooth particle mesh using beta-Euler splines (recommended)"))
+                       "SPME is the smooth particle mesh using beta-Euler splines (recommended)", &
+                       "DSF is a linear scaling pairwise method, using real space and a correction"))
+         !FI - END CHANGE
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
@@ -371,6 +379,33 @@ CONTAINS
                           usage="epsilon 1e-6", default_r_val=1.e-6_dp)
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
+
+      !FI - CHANGE - creating section for DSF charges in charged/excited molecule
+      CALL section_create(subsection, __LOCATION__, name="CHARGE_STATE",                         &
+                      description="A keyword only used when running surface"// &
+      " hopping simulations. Tell CP2K what partial charges a molecule has"// &
+      " in its charged state. Values are given as a list of reals separated"//&
+      " by spaces.", n_keywords=2, n_subsections=0, repeats=.FALSE.)
+
+      CALL keyword_create(keyword, __LOCATION__,  name="_DEFAULT_KEYWORD_",                      &
+                      description="The charges on 1 molecule in its"//         &    
+                                  " charged state.", repeats=.TRUE.,           &    
+                       type_of_var=real_t, n_var=-1  )    
+
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+
+      CALL keyword_create(keyword, __LOCATION__,  name="PRINT_CHARGES",                          &
+                      description="Choose whether you want to print the "//    &    
+                                  "charges of each state", repeats=.FALSE.,    &    
+                       default_l_val=.FALSE.)    
+
+      CALL section_add_keyword(subsection, keyword)
+      CALL keyword_release(keyword)
+
+      CALL section_add_subsection(section, subsection)
+      CALL section_release(subsection)
+      !FI - END CHANGE
 
       NULLIFY (subsection)
       CALL create_rsgrid_section(subsection)

@@ -45,7 +45,10 @@ MODULE input_cp2k_force_eval
    USE input_val_types,                 ONLY: char_t,&
                                               integer_t,&
                                               lchar_t,&
-                                              real_t
+                                              real_t,&
+                                              !FI - CHANGE
+                                              logical_t
+                                              !FI - END CHANGE
    USE kinds,                           ONLY: dp
    USE string_utilities,                ONLY: s2a
 #include "./base/base_uses.f90"
@@ -125,6 +128,17 @@ CONTAINS
       CALL section_add_keyword(section, keyword)
       CALL keyword_release(keyword)
 
+      !FI - CHANGE
+      CALL keyword_create(keyword, __LOCATION__, name="DO_DECOMP",&
+                  description="Whether to apply addition-subtraction scheme."//&
+                  "This keyword is part of FIST method. When True, each"//&
+                  "energy term in the given FORCE_EVAL is decomposed in molecular contributions." ,&
+                  usage="DO_DECOMP {logical}", type_of_var=logical_t,&
+                  lone_keyword_l_val=.False., default_l_val=.False.)
+      CALL section_add_keyword(section,keyword)
+      CALL keyword_release(keyword)
+      !FI - END CHANGE 
+
       CALL create_ext_pot_section(subsection)
       CALL section_add_subsection(section, subsection)
       CALL section_release(subsection)
@@ -181,7 +195,48 @@ CONTAINS
       CALL section_add_subsection(section, subsection)
       CALL section_release(subsection)
 
+      !FI - CHANGE
+      CALL create_ener_decomp_section(subsection)
+      CALL section_add_subsection(section, subsection)
+      CALL section_release(subsection)
+      !FI - END CHANGE
+
    END SUBROUTINE create_force_eval_section
+
+!FI - CHANGE (21-10-26)
+! *****************************************************************************
+!> \brief Creates the section for decomposing the energies in fist
+!> \param section ... 
+!> \date 07.2018
+!> \OG author Matt
+! *****************************************************************************
+  SUBROUTINE create_ener_decomp_section(section)
+    TYPE(section_type), POINTER              :: section
+    TYPE(keyword_type), POINTER              :: keyword
+
+    NULLIFY(section, keyword)
+    CALL section_create(section, __LOCATION__, name="ENERGY_DECOMP",&
+         description="Section controlling the decomposition of energies for"//&
+         " individual molecules in FIST and addition-subtraction scheme",&
+         n_keywords=2, n_subsections=0, repeats=.FALSE.)
+
+    CALL keyword_create(keyword, __LOCATION__, name="NUM_ACTIVE_ATOMS", &
+                        description="Number of atoms in all active molecules", &
+                        type_of_var=integer_t, &
+                        usage="NUM_ACTIVE_ATOMS {INT}")
+    CALL section_add_keyword(section, keyword)
+    CALL keyword_release(keyword)
+
+    CALL keyword_create(keyword, __LOCATION__, name="INDEX_MOL_DECOMP",&
+         description='Specify the index -ordering referred to xyz (or topology) file-'//&
+                     ' of the molecules part of the active region', &
+         usage="INDEX_MOL_DECOMP <INTEGER> .. <INTEGER>", &
+         type_of_var=integer_t,  n_var=-1, default_i_vals=(/1/))
+    CALL section_add_keyword(section,keyword)
+    CALL keyword_release(keyword)
+
+  END SUBROUTINE create_ener_decomp_section
+  !FI - END CHANGE
 
 ! **************************************************************************************************
 !> \brief Creates the section for applying an external potential
