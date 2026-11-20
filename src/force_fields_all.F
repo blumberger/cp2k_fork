@@ -53,7 +53,10 @@ MODULE force_fields_all
    USE kinds,                           ONLY: default_path_length,&
                                               default_string_length,&
                                               dp
-   USE mathconstants,                   ONLY: sqrthalf
+   !FI - CHANGE - oorootpi needed for DSF cutoffs
+   USE mathconstants,                   ONLY: oorootpi, &
+                                              sqrthalf
+   !FI - END CHANGE
    USE memory_utilities,                ONLY: reallocate
    USE molecule_kind_types,             ONLY: &
         bend_type, bond_type, get_molecule_kind, impr_type, molecule_kind_type, opbend_type, &
@@ -63,6 +66,9 @@ MODULE force_fields_all
    USE pair_potential,                  ONLY: get_nonbond_storage,&
                                               spline_nonbond_control
    USE pair_potential_coulomb,          ONLY: potential_coulomb
+   !FI - CHANGE - import DSF ewald type
+   USE pw_poisson_types,                ONLY: do_ewald_dsf
+   !FI - END CHANGE
    USE pair_potential_types,            ONLY: &
         ace_type, allegro_type, deepmd_type, ea_type, lj_charmm_type, lj_type, mace_type, &
         nequip_type, nn_type, nosh_nosh, nosh_sh, pair_potential_lj_create, &
@@ -3516,6 +3522,10 @@ CONTAINS
       REAL(KIND=dp)                                      :: alpha, beta, mm_radius1, mm_radius2, &
                                                             rcut2, rcut2_ewald, tmp
       REAL(KIND=dp), DIMENSION(:, :, :), POINTER         :: interaction_cutoffs
+      !FI - CHANGE - DSF cutoff terms (used by DSF and surface hopping electrostatics)
+      REAL(KIND=dp)                                      :: rcut, x
+      REAL(KIND=dp), DIMENSION(:, :), POINTER            :: interaction_cutoffs_dsf
+      !FI - END CHANGE
       TYPE(atomic_kind_type), POINTER                    :: atomic_kind
 
       CALL timeset(routineN, handle)
@@ -3532,6 +3542,10 @@ CONTAINS
       ! to make the electrostatic interaction continuous at ewald_env%rcut
       ALLOCATE (interaction_cutoffs(3, nkinds, nkinds))
       interaction_cutoffs = 0.0_dp
+      !FI - CHANGE - always allocate the DSF cutoffs (zero unless DSF is used)
+      ALLOCATE (interaction_cutoffs_dsf(nkinds, nkinds))
+      interaction_cutoffs_dsf = 0.0_dp
+      !FI - END CHANGE
 
       ! Compute the interaction cutoff if SHIFT_CUTOFF is active
       IF (ff_type%shift_cutoff) THEN
@@ -3549,6 +3563,16 @@ CONTAINS
                IF (rcut2 > 0) THEN
                   atomic_kind => atomic_kind_set(i2)
                   CALL get_atomic_kind(atomic_kind=atomic_kind, mm_radius=mm_radius2)
+                  !FI - CHANGE - Damped shifted forces method (ported from flavoured-cptk)
+                  IF (ewald_type == do_ewald_dsf) THEN
+                     rcut = SQRT(rcut2_ewald)
+                     x = alpha*rcut
+                     interaction_cutoffs(:, i1, i2) = erfc(x)/rcut
+                     interaction_cutoffs_dsf(i1, i2) = erfc(x)/rcut2_ewald + &
+                                                       2.0_dp*oorootpi*alpha*EXP(-x**2)/rcut
+                     CYCLE
+                  END IF
+                  !FI - END CHANGE
                   ! cutoff for core-core
                   interaction_cutoffs(1, i1, i2) = potential_coulomb(rcut2, tmp, &
                                                                      1.0_dp, ewald_type, alpha, 0.0_dp, 0.0_dp)
@@ -3573,7 +3597,10 @@ CONTAINS
          END DO
       END IF
 
-      CALL ewald_env_set(ewald_env, interaction_cutoffs=interaction_cutoffs)
+      !FI - CHANGE - also store the DSF cutoffs
+      CALL ewald_env_set(ewald_env, interaction_cutoffs=interaction_cutoffs, &
+                         interaction_cutoffs_dsf=interaction_cutoffs_dsf)
+      !FI - END CHANGE
 
       CALL timestop(handle)
 
