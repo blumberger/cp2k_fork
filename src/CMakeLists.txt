@@ -440,6 +440,7 @@ list(
   nnp_force.F
   nnp_model.F
   #FI - CHANGE
+  non_adiabatic_methods.F
   non_adiabatic_utils.F
   #FI - END CHANGE
   local_gemm_api.F
