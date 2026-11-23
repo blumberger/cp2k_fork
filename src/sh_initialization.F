@@ -443,7 +443,7 @@ CONTAINS
          sh_env%freeze_multip_forces = .FALSE.  !??? do I need this
          !> FE block (TRESP) is also intialized in the following subroutine
 
-         CALL read_list_frz_couplings(ninteractions, frz_couplings_list, sh_env%frz_coup_connectivity, sh_env%frz_couplings) 
+         !CALL read_list_frz_couplings(ninteractions, frz_couplings_list, sh_env%frz_coup_connectivity, sh_env%frz_couplings) 
  
          CALL set_aom_env_fect(nadiab, norbitals, natom,positions_tp,adiab_section,sh_env)
 
