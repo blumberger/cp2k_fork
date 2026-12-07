@@ -39,7 +39,10 @@ MODULE input_cp2k_mixed
    USE input_val_types,                 ONLY: integer_t,&
                                               lchar_t,&
                                               logical_t,&
-                                              real_t
+                                              real_t,&
+                                              !FI - CHANGE
+                                              char_t
+                                              !FI - END CHANGE
    USE kinds,                           ONLY: dp
    USE string_utilities,                ONLY: s2a
 #include "./base/base_uses.f90"

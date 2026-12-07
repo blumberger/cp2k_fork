@@ -353,7 +353,7 @@ CONTAINS
          END IF
       END IF
       !FI - END CHANGE
-      IF (ASSOCIATED(mixed_env%cdft_control)) &
+      IF (ASSOCIATED(mixed_env%cdft_control)) THEN
          CALL mixed_cdft_type_release(mixed_env%cdft_control)
       END IF
       IF (ASSOCIATED(mixed_env%strength)) THEN
